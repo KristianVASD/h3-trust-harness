@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import {
   HhhShortlistRequestSchema,
+  buildShortlistContext,
   buildVisitList,
+  serviceKeywords,
   decideAssessment,
   filterHitsToSearch,
   lookupOutcome,
@@ -233,6 +235,52 @@ describe("deep search request", () => {
     assert.equal(desk.jobText, "Groepenkast vervangen.");
     assert.equal(desk.postcode4, "2161");
     assert.deepEqual(desk.companies, []);
+  });
+});
+
+describe("job context", () => {
+  it("turns the job text and element code into service keywords", () => {
+    assert.deepEqual(
+      serviceKeywords({
+        tradeId: "electro",
+        jobText: "Groepenkast vervangen.",
+        elementCodes: ["meterkast"],
+      }),
+      ["groepenkast", "vervangen", "meterkast", "groepen", "aardlek"],
+    );
+  });
+
+  it("keeps a strict service match off unless the request asks for it", () => {
+    const parsed = HhhShortlistRequestSchema.parse({
+      requestId: "hhh-1",
+      tradeId: "electro",
+      postcode4: "2161",
+    });
+    assert.equal(parsed.strictServiceMatch, undefined);
+    const strict = HhhShortlistRequestSchema.parse({
+      requestId: "hhh-1",
+      tradeId: "electro",
+      postcode4: "2161",
+      strictServiceMatch: true,
+    });
+    assert.equal(strict.strictServiceMatch, true);
+    const context = buildShortlistContext({
+      placeLabel: "Lisse",
+      postcode4: "2161",
+      lat: 52.26,
+      lon: 4.55,
+      tradeId: "electro",
+      elementCodes: ["meterkast"],
+      jobText: "Groepenkast vervangen.",
+    });
+    assert.equal(context.tradeLabel, "Elektriciens");
+    assert.deepEqual(context.serviceKeywords, [
+      "groepenkast",
+      "vervangen",
+      "meterkast",
+      "groepen",
+      "aardlek",
+    ]);
   });
 });
 

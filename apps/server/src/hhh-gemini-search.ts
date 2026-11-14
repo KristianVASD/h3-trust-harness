@@ -7,12 +7,16 @@ import {
   GeminiSourceCandidatesSchema,
   reviewFoundFirms,
   websiteHost,
+  type BranchePointer,
+  type CandidateSourceUrls,
   type GeminiCandidate,
   type GeminiCheck,
   type GeminiEvidenceResult,
   type GeminiLandscape,
   type GeminiReview,
   type GeminiUsage,
+  type LocalMentionPointer,
+  type LocalOrganizationSeed,
 } from "@h3-trust/schema";
 import { parseJsonObject } from "./address-search-llm.js";
 
@@ -167,15 +171,94 @@ function firstText(row: Record<string, unknown>, keys: readonly string[]): strin
   return "";
 }
 
+function readSourceUrls(value: unknown): CandidateSourceUrls | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  const website = firstText(row, ["website", "site"]);
+  const phone = firstText(row, ["phone", "telefoon"]);
+  const address = firstText(row, ["address", "adres"]);
+  if (!website && !phone && !address) return undefined;
+  return {
+    ...(website ? { website } : {}),
+    ...(phone ? { phone } : {}),
+    ...(address ? { address } : {}),
+  };
+}
+
+function readLocalMention(value: unknown): LocalMentionPointer | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  const organization = firstText(row, ["organization", "organisatie", "name", "naam"]);
+  const sourceUrl = firstText(row, ["source_url", "sourceUrl", "url"]);
+  const kind = firstText(row, ["kind", "soort"]).toLowerCase();
+  if (!organization || !sourceUrl) return undefined;
+  if (kind !== "ov" && kind !== "sport" && kind !== "festivity") return undefined;
+  return {
+    organization,
+    kind,
+    role: firstText(row, ["role", "rol"]),
+    sourceUrl,
+  };
+}
+
+function readBranche(value: unknown): BranchePointer | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  const organization = firstText(row, ["organization", "organisatie", "name", "naam"]);
+  const sourceUrl = firstText(row, ["source_url", "sourceUrl", "url"]);
+  if (!organization || !sourceUrl) return undefined;
+  return { organization, sourceUrl };
+}
+
+function rosterKind(value: string): LocalOrganizationSeed["kind"] | null {
+  if (value === "ov" || value === "sport" || value === "festivity" || value === "branche") {
+    return value;
+  }
+  return null;
+}
+
+/** Public pages named next to the companies. They are not evidence yet. */
+export function proposedOrganizations(raw: Record<string, unknown>): LocalOrganizationSeed[] {
+  const list = Array.isArray(raw.local_organizations)
+    ? raw.local_organizations
+    : Array.isArray(raw.lokale_organisaties)
+      ? raw.lokale_organisaties
+      : [];
+  const out: LocalOrganizationSeed[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const name = firstText(row, ["name", "naam"]);
+    const url = firstText(row, ["url", "website"]);
+    const kind = rosterKind(firstText(row, ["kind", "soort"]).toLowerCase());
+    if (!name || !url || !kind) continue;
+    out.push({
+      name,
+      url,
+      kind,
+      publicPage: firstText(row, ["public_page", "publicPage", "publieke_pagina"]) || url,
+    });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 /** Read the model list. A missing website stays empty so a phone or address can still be kept. */
 export function proposedCandidates(raw: Record<string, unknown>): GeminiCandidate[] {
-  const list = Array.isArray(raw.companies) ? raw.companies : [];
+  const list = Array.isArray(raw.companies)
+    ? raw.companies
+    : Array.isArray(raw.bedrijven)
+      ? raw.bedrijven
+      : [];
   const out: GeminiCandidate[] = [];
   for (const item of list) {
     if (!item || typeof item !== "object") continue;
     const row = item as Record<string, unknown>;
     const name = firstText(row, ["name", "naam"]);
     if (!name) continue;
+    const localMention = readLocalMention(row.local_mention ?? row.lokale_vermelding);
+    const brancheMembership = readBranche(row.branche_membership ?? row.branche);
+    const sourceUrls = readSourceUrls(row.source_urls ?? row.bron_urls);
     out.push({
       name,
       website: firstText(row, ["website", "url", "site"]),
@@ -184,6 +267,9 @@ export function proposedCandidates(raw: Record<string, unknown>): GeminiCandidat
       email: firstText(row, ["email", "e-mail"]),
       candidateBasis: textList(row.candidate_basis ?? row.candidateBasis),
       riskFlags: textList(row.risk_flags ?? row.riskFlags),
+      ...(sourceUrls ? { sourceUrls } : {}),
+      ...(localMention ? { localMention } : {}),
+      ...(brancheMembership ? { brancheMembership } : {}),
     });
   }
   return out;
@@ -196,6 +282,8 @@ export async function findLocalCompanies(args: {
   tradeLabel: string;
   jobText: string;
   place: string;
+  serviceKeywords?: readonly string[];
+  broaden?: boolean;
 }): Promise<{
   companies: GeminiCandidate[];
   skipped: string[];
@@ -203,22 +291,29 @@ export async function findLocalCompanies(args: {
   parsed: boolean;
   usage: GeminiUsage;
   cutOff: boolean;
+  citations: string[];
+  organizations: LocalOrganizationSeed[];
 }> {
   const jobLine =
     args.jobText.trim() ||
     `particulier onderhoud door een ${args.tradeLabel.toLowerCase()}`;
+  const keywords = (args.serviceKeywords ?? []).map((word) => word.trim()).filter(Boolean);
   const messages = [
     {
       role: "system",
       content: [
         "Maak een kandidatenlijst, geen betrouwbaarheidsoordeel.",
         "Vind maximaal 10 echte vakbedrijven die fysiek gevestigd zijn in of nabij de gevraagde plaats en de klus voor particulieren uitvoeren.",
-        "Geef voorkeur aan een unieke bedrijfsnaam, eigen website, volledig vestigingsadres, lokaal of direct 06-nummer, zichtbare eigenaar/team/historie en diensten die bij de klus passen.",
+        "Geef voorkeur aan een unieke bedrijfsnaam, eigen website, volledig vestigingsadres, lokaal of direct 06-nummer, zichtbare eigenaar/team/historie en diensten die bij de kluswoorden passen.",
         "Noteer als risk_flags: een generieke vak-plus-plaatsnaam, veel plaats-landingspagina's, vage bedrijfsidentiteit, virtueel of postadres, landelijke doorschakeling en een 085/088-nummer.",
         "Neem een bedrijf met alleen een 085- of 088-nummer niet op.",
         "Geen tussenpersonen, vergelijkers of offerteplatforms. Gebruik de eigen website als je die vond en verzin geen bedrijf of URL.",
         "Een bedrijf zonder website mag terug met telefoonnummer en adres. Geef minder dan 10 als er onvoldoende aannemelijke kandidaten zijn.",
-        'Antwoord alleen met JSON: {"companies":[{"name":"","address":"","website":"","phone":"","email":"","candidate_basis":[""],"risk_flags":[""]}]}',
+        "Een URL is een pointer, geen bewijs. Zet source_urls alleen als je de pagina echt hebt gezien.",
+        "local_mention is een ondernemersvereniging, sportclub of feestcommissie waar de bedrijfsnaam op staat. kind is ov, sport of festivity.",
+        "branche_membership is een brancheorganisatie waar het bedrijf lid van is.",
+        "local_organizations zijn de publieke pagina's van die clubs en verenigingen, los van de bedrijven.",
+        'Antwoord alleen met JSON: {"companies":[{"name":"","address":"","website":"","phone":"","email":"","candidate_basis":[""],"risk_flags":[""],"source_urls":{"website":"","phone":"","address":""},"local_mention":{"organization":"","kind":"ov","role":"","source_url":""},"branche_membership":{"organization":"","source_url":""}}],"local_organizations":[{"name":"","url":"","kind":"sport","public_page":""}]}',
       ].join("\n"),
     },
     {
@@ -228,20 +323,27 @@ export async function findLocalCompanies(args: {
         `Vak: ${args.tradeLabel}`,
         `Klus: ${jobLine}`,
         "Vind lokale bedrijven die een huishouden hiervoor kan inhuren.",
+        `Kluswoorden: ${keywords.join(", ")}`,
+        ...(args.broaden
+          ? ["De vorige poging gaf niets bruikbaars. Zoek breder in de regio."]
+          : []),
       ].join("\n"),
     },
   ];
-  const { content, usage, cutOff } = await ask(messages, { maxResults: 10 });
+  const { content, urls, usage, cutOff } = await ask(messages, { maxResults: 10 });
   if (!content) {
     throw new Error(
       "Find step returned no company list. The model used the whole reply before the JSON.",
     );
   }
   let proposed: GeminiCandidate[] = [];
+  let organizations: LocalOrganizationSeed[] = [];
   let raw = "";
   let parsed = true;
   try {
-    proposed = proposedCandidates(parseJsonObject(content));
+    const body = parseJsonObject(content);
+    proposed = proposedCandidates(body);
+    organizations = proposedOrganizations(body);
   } catch {
     raw = content.slice(0, 500);
     parsed = false;
@@ -255,6 +357,8 @@ export async function findLocalCompanies(args: {
     parsed,
     usage,
     cutOff,
+    citations: urls.slice(0, 20),
+    organizations,
   };
 }
 

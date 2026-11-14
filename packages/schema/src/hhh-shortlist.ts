@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { matchPageToTrades } from "./address-search";
-import { foldTradeLabel, tradeLabel, TradeIdSchema, type TradeId } from "./trades";
+import {
+  foldTradeLabel,
+  serviceKeywords,
+  tradeLabel,
+  TradeIdSchema,
+  type TradeId,
+} from "./trades";
 
 /** How long a stored check may be reused before the website is read again. */
 export const PARTNER_FACT_TTL_MS = 90 * 24 * 60 * 60 * 1000;
@@ -26,6 +32,13 @@ export const CategorySignalSchema = z.enum([
 ]);
 export type CategorySignal = z.infer<typeof CategorySignalSchema>;
 
+export const FactVerificationSchema = z.enum([
+  "page_fetched",
+  "rdap_confirmed",
+  "model_claim",
+]);
+export type FactVerification = z.infer<typeof FactVerificationSchema>;
+
 export const PartnerFactSchema = z.object({
   kind: z.enum([
     "website",
@@ -35,13 +48,26 @@ export const PartnerFactSchema = z.object({
     "sport",
     "festivity",
     "professional",
+    "local_org",
+    "rdap",
+    "branche",
   ]),
   sourceUrl: z.string().min(1),
   observedAt: z.string().min(1),
   expiresAt: z.string().min(1),
   sourceName: z.string().optional(),
+  verification: FactVerificationSchema.optional(),
+  claim: z.string().optional(),
+  extra: z.record(z.string(), z.unknown()).optional(),
 });
 export type PartnerFact = z.infer<typeof PartnerFactSchema>;
+
+export const ServiceMatchSchema = z.object({
+  matched: z.boolean(),
+  snippet: z.string().nullable().optional(),
+  keywordsChecked: z.array(z.string()).default([]),
+});
+export type ServiceMatch = z.infer<typeof ServiceMatchSchema>;
 
 export const PartnerTrustSchema = z.object({
   status: PartnerTrustStatusSchema,
@@ -53,6 +79,7 @@ export const PartnerTrustSchema = z.object({
   matchNote: z.string().optional(),
   elementCodes: z.array(z.string()).default([]),
   categorySignal: CategorySignalSchema.optional(),
+  serviceMatch: ServiceMatchSchema.optional(),
   facts: z.array(PartnerFactSchema).default([]),
   /** Set when a customer recommendation passed the gate. Drives the Aanbevolen badge. */
   recommendedAt: z.string().optional(),
@@ -60,6 +87,51 @@ export const PartnerTrustSchema = z.object({
   invitedAt: z.string().optional(),
 });
 export type PartnerTrust = z.infer<typeof PartnerTrustSchema>;
+
+export const ShortlistContextSchema = z.object({
+  placeLabel: z.string().min(1),
+  postcode4: z.string().optional(),
+  gemeente: z.string().optional(),
+  woonplaats: z.string().optional(),
+  lat: z.number(),
+  lon: z.number(),
+  tradeId: TradeIdSchema,
+  tradeLabel: z.string().min(1),
+  elementCodes: z.array(z.string()).default([]),
+  jobText: z.string().default(""),
+  serviceKeywords: z.array(z.string()).max(12).default([]),
+});
+export type ShortlistContext = z.infer<typeof ShortlistContextSchema>;
+
+export function buildShortlistContext(args: {
+  placeLabel: string;
+  postcode4?: string;
+  gemeente?: string;
+  woonplaats?: string;
+  lat: number;
+  lon: number;
+  tradeId: TradeId;
+  elementCodes: readonly string[];
+  jobText: string;
+}): ShortlistContext {
+  return ShortlistContextSchema.parse({
+    placeLabel: args.placeLabel,
+    postcode4: args.postcode4,
+    gemeente: args.gemeente,
+    woonplaats: args.woonplaats,
+    lat: args.lat,
+    lon: args.lon,
+    tradeId: args.tradeId,
+    tradeLabel: tradeLabel(args.tradeId),
+    elementCodes: [...args.elementCodes],
+    jobText: args.jobText,
+    serviceKeywords: serviceKeywords({
+      tradeId: args.tradeId,
+      jobText: args.jobText,
+      elementCodes: args.elementCodes,
+    }),
+  });
+}
 
 export const HhhShortlistRequestSchema = z
   .object({
@@ -75,6 +147,8 @@ export const HhhShortlistRequestSchema = z
     jobText: z.string().trim().max(400).optional(),
     /** HandyHouseHelp asks a person to search. No automatic shortlist is started. */
     deepSearch: z.boolean().optional(),
+    /** When set, a stored company counts only if its service match is true. */
+    strictServiceMatch: z.boolean().optional(),
   })
   .refine((value) => Boolean(value.postcode4 || value.gemeente), {
     message: "postcode4 or gemeente is required",
@@ -111,6 +185,11 @@ export const HhhShortlistCompanySchema = z.object({
         "beperkt_bewijs",
         "risicosignaal",
         "aanbevolen",
+        "website_bevestigd",
+        "domein_geverifieerd",
+        "adres_aanwezig",
+        "klus_match",
+        "branche_lid",
       ]),
     )
     .max(8)

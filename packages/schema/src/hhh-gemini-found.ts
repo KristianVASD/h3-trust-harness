@@ -3,7 +3,6 @@ import { publicHttpUrl } from "./site-email";
 import { foldTradeLabel, tradeLabel, TradeIdSchema, type TradeId } from "./trades";
 import {
   HhhShortlistCompanySchema,
-  evidenceFresh,
   factExpiry,
   canonicalWebsite,
   placeMatchesTrust,
@@ -150,6 +149,49 @@ export const GeminiCheckSchema = z.object({
 });
 export type GeminiCheck = z.infer<typeof GeminiCheckSchema>;
 
+export type LocalHit = {
+  kind:
+    | "ov"
+    | "sport"
+    | "festivity"
+    | "professional"
+    | "website"
+    | "search"
+    | "local_org"
+    | "branche";
+  sourceName: string;
+  url: string;
+  relation: string;
+  host: string;
+  extra?: Record<string, unknown>;
+};
+
+export type CandidateSourceUrls = {
+  website?: string;
+  phone?: string;
+  address?: string;
+};
+
+export type LocalMentionPointer = {
+  organization: string;
+  kind: "ov" | "sport" | "festivity";
+  role: string;
+  sourceUrl: string;
+};
+
+export type BranchePointer = {
+  organization: string;
+  sourceUrl: string;
+};
+
+/** A public page the find step noticed. Not evidence until the page is fetched. */
+export type LocalOrganizationSeed = {
+  name: string;
+  url: string;
+  kind: "ov" | "sport" | "festivity" | "branche";
+  publicPage: string;
+};
+
 export type GeminiCandidate = {
   name: string;
   website: string;
@@ -160,6 +202,20 @@ export type GeminiCandidate = {
   contactUrl?: string;
   candidateBasis?: string[];
   riskFlags?: string[];
+  /** Pages the model named. A pointer is not a fact. */
+  sourceUrls?: CandidateSourceUrls;
+  localMention?: LocalMentionPointer;
+  brancheMembership?: BranchePointer;
+  serviceMatch?: {
+    matched: boolean;
+    snippet: string | null;
+    keywordsChecked: string[];
+  };
+  /** Eight digits read from the company site. */
+  kvkNumber?: string;
+  /** Set after a fetched club or branche page named the company. */
+  pointerVerified?: boolean;
+  verifiedHits?: LocalHit[];
 };
 
 const LANDSCAPE_LISTING_TYPES = ["members", "sponsors", "partners", "register", "search"] as const;
@@ -350,6 +406,7 @@ export function reviewFoundFirms(proposed: readonly GeminiCandidate[]): {
     }
     if (host) seen.add(host);
     kept.push({
+      ...row,
       name,
       website: website ?? "",
       address,
@@ -368,14 +425,6 @@ export function selectFoundFirms(
 ): GeminiCandidate[] {
   return reviewFoundFirms(proposed).kept;
 }
-
-export type LocalHit = {
-  kind: "ov" | "sport" | "festivity" | "professional" | "website" | "search";
-  sourceName: string;
-  url: string;
-  relation: string;
-  host: string;
-};
 
 export type GeminiFoundCompany = GeminiCandidate & {
   sourceCount: number;
@@ -473,6 +522,52 @@ export function reviewedGeminiCompanies(
     });
   }
   return rankFound(rows);
+}
+
+const REVIEW_DROP_REASONS = new Set([
+  "platform",
+  "identity_mismatch",
+  "clear_trade_mismatch",
+]);
+
+/**
+ * A hard reason removes the firm. Any other keep=false stays, with a risk flag.
+ * Firms the review did not mention stay as they are.
+ */
+export function applyReviewDecision(
+  companies: readonly GeminiFoundCompany[],
+  review: GeminiReview,
+): { kept: GeminiFoundCompany[]; dropped: string[] } {
+  const kept: GeminiFoundCompany[] = [];
+  const dropped: string[] = [];
+  for (const company of companies) {
+    const verdict = reviewFor(company, review);
+    if (!verdict) {
+      kept.push(company);
+      continue;
+    }
+    const reason = verdict.hard_reject_reason?.trim() ?? "";
+    if (!verdict.keep && REVIEW_DROP_REASONS.has(reason)) {
+      dropped.push(`${company.name}: ${reason}`);
+      continue;
+    }
+    const flags = [
+      ...new Set([
+        ...(company.riskFlags ?? []),
+        ...verdict.risk_flags,
+        ...(reason ? [reason] : []),
+        ...(!verdict.keep ? ["review_hold"] : []),
+      ]),
+    ];
+    kept.push({
+      ...company,
+      riskFlags: flags,
+      matchNote: verdict.summary.slice(0, 400) || company.matchNote,
+      jobFit: verdict.job_fit,
+      locationChecked: verdict.location_checked,
+    });
+  }
+  return { kept, dropped };
 }
 
 /** Copy the review note onto firms the code already kept. It cannot add or remove one. */
@@ -727,7 +822,7 @@ export function applyShortlistGates(args: {
     const street = hasStreetAddress(candidate.address, args.place);
     const usablePhone = dutchPhoneDigits(listed.phone).length > 0;
     const listing = domainDecision(age, street, usablePhone);
-    if (listing === "drop") {
+    if (listing === "drop" && !candidate.pointerVerified) {
       dropped.push(`${candidate.name}: young domain`);
       continue;
     }
@@ -737,14 +832,54 @@ export function applyShortlistGates(args: {
       phone: listed.phone || candidate.phone,
       sourceCount: 1,
       matchNote: (basis.join("; ") || `Gevonden in ${args.place}.`).slice(0, 400),
-      hits: [],
+      hits: candidate.verifiedHits ?? [],
       jobFit: true,
       locationChecked: street,
       professionalConnection: false,
       evidenceLevel: "limited",
-      listing,
+      listing: listing === "drop" ? "gevonden" : listing,
       domainAgeYears: age,
     });
+  }
+  return { kept, dropped };
+}
+
+const PROOF_HIT_KINDS = new Set([
+  "ov",
+  "sport",
+  "festivity",
+  "local_org",
+  "branche",
+]);
+
+function proofHit(row: GeminiFoundCompany): boolean {
+  return row.hits.some((hit) => PROOF_HIT_KINDS.has(hit.kind));
+}
+
+/** A homepage, a confirmed domain age, or a fetched pointer. A model pointer alone is not enough. */
+export function hasVerifiedFact(row: GeminiFoundCompany): boolean {
+  if (canonicalWebsite(row.website)) return true;
+  if (row.domainAgeYears != null && row.domainAgeYears >= FOUND_MIN_DOMAIN_YEARS) return true;
+  return proofHit(row);
+}
+
+/** Review only a firm with a risk flag, or with nothing beyond a website. */
+export function companyNeedsReview(row: GeminiFoundCompany): boolean {
+  if ((row.riskFlags ?? []).some((flag) => flag.trim())) return true;
+  const rdap = row.domainAgeYears != null && row.domainAgeYears >= FOUND_MIN_DOMAIN_YEARS;
+  return !rdap && !proofHit(row);
+}
+
+/** Drop firms that survived the hard gates without a fetched or RDAP fact. */
+export function dropWithoutProof(rows: readonly GeminiFoundCompany[]): {
+  kept: GeminiFoundCompany[];
+  dropped: string[];
+} {
+  const kept: GeminiFoundCompany[] = [];
+  const dropped: string[] = [];
+  for (const row of rows) {
+    if (hasVerifiedFact(row)) kept.push(row);
+    else dropped.push(`${row.name}: insufficient_evidence`);
   }
   return { kept, dropped };
 }
@@ -810,24 +945,55 @@ function ownSiteFact(fact: PartnerFact, website?: string): boolean {
   return host === own || host.endsWith(`.${own}`) || own.endsWith(`.${host}`);
 }
 
-/** Club, festivity, and association pages. A phone book, an SBI line, or the firm's own site is not local proof. */
-function localFacts(trust: PartnerTrust | undefined, website?: string): PartnerFact[] {
-  return (trust?.facts ?? []).filter(
-    (fact) =>
-      (fact.kind === "ov" || fact.kind === "sport" || fact.kind === "festivity") &&
-      !directoryFact(fact) &&
-      !ownSiteFact(fact, website),
-  );
+const LEGACY_PAGE_KINDS = new Set([
+  "website",
+  "ov",
+  "sport",
+  "festivity",
+  "professional",
+  "local_org",
+]);
+
+const LOCAL_FACT_KINDS = new Set(["ov", "sport", "festivity", "local_org"]);
+
+function factStillFresh(fact: PartnerFact, now: number): boolean {
+  const expires = Date.parse(fact.expiresAt);
+  return Number.isFinite(expires) && expires > now;
 }
 
-function reviewedFacts(trust: PartnerTrust | undefined, website?: string): PartnerFact[] {
-  const acceptedLocal = new Set(localFacts(trust, website));
-  return (trust?.facts ?? []).filter(
-    (fact) =>
-      fact.kind === "website" ||
-      (fact.kind === "professional" && !directoryFact(fact) && !ownSiteFact(fact, website)) ||
-      acceptedLocal.has(fact),
-  );
+/** A stored fact that may back a public label. A model claim and a directory never do. */
+export function factCountsForCache(
+  fact: PartnerFact,
+  website?: string,
+  now = Date.now(),
+): boolean {
+  if (!factStillFresh(fact, now)) return false;
+  if (fact.verification === "model_claim") return false;
+  if (fact.kind === "search" || fact.kind === "list_mention") return false;
+  if (directoryFact(fact)) return false;
+  const legacy =
+    fact.verification == null && LEGACY_PAGE_KINDS.has(fact.kind);
+  const fetched = fact.verification === "page_fetched" && fact.kind !== "rdap";
+  const confirmed = fact.verification === "rdap_confirmed" && fact.kind === "rdap";
+  if (!legacy && !fetched && !confirmed) return false;
+  if (fact.kind === "branche" && fact.verification !== "page_fetched") return false;
+  if (
+    (LOCAL_FACT_KINDS.has(fact.kind) ||
+      fact.kind === "professional" ||
+      fact.kind === "branche") &&
+    ownSiteFact(fact, website)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function cacheableFacts(
+  trust: PartnerTrust | undefined,
+  website?: string,
+  now = Date.now(),
+): PartnerFact[] {
+  return (trust?.facts ?? []).filter((fact) => factCountsForCache(fact, website, now));
 }
 
 function storedMatchNote(trust: PartnerTrust, facts: readonly PartnerFact[]): string {
@@ -852,7 +1018,7 @@ export function selectFreshFound(
       if (trust.score < 1) return false;
       if (company.localAuthenticity?.verdict === "fake_local") return false;
       if (!placeMatchesTrust(trust, query)) return false;
-      return evidenceFresh(reviewedFacts(trust, company.website_url), now);
+      return cacheableFacts(trust, company.website_url, now).length > 0;
     })
     .sort(
       (a, b) =>
@@ -861,16 +1027,98 @@ export function selectFreshFound(
     );
 }
 
-function publishedLocalHits(row: GeminiFoundCompany): LocalHit[] {
-  const own = websiteHost(row.website);
-  return row.hits.filter((hit) => {
-    if (hit.kind !== "ov" && hit.kind !== "sport" && hit.kind !== "festivity") return false;
-    if (!hit.host || nationalDirectoryHost(hit.host)) return false;
-    if (own && (hit.host === own || hit.host.endsWith(`.${own}`) || own.endsWith(`.${hit.host}`))) {
-      return false;
-    }
-    return true;
-  });
+function roundScore(value: number): number {
+  const clamped = Math.min(100, Math.max(0, value));
+  return Math.round(clamped * 10) / 10;
+}
+
+function domainAgeFromFact(fact: PartnerFact): number {
+  const age = fact.extra?.domainAgeYears;
+  return typeof age === "number" && Number.isFinite(age) ? age : FOUND_MIN_DOMAIN_YEARS;
+}
+
+export type DerivedPublicCard = {
+  status: "gevonden" | "geverifieerd" | "lokaal_verbonden";
+  badges: HhhShortlistCompany["badges"];
+  score: number;
+  sourceCount: number;
+  evidence: HhhShortlistCompany["evidence"];
+};
+
+/**
+ * Status, badges, score and evidence are a function of stored facts.
+ * A cache hit and a fresh run of the same facts therefore publish the same card.
+ */
+export function derivePublicCard(args: {
+  facts: readonly PartnerFact[];
+  website?: string;
+  address?: string;
+  place?: string;
+  riskFlags?: readonly string[];
+  serviceMatched?: boolean;
+  recommended?: boolean;
+  now?: number;
+}): DerivedPublicCard | null {
+  const now = args.now ?? Date.now();
+  const facts = args.facts.filter((fact) => factCountsForCache(fact, args.website, now));
+  if (facts.length === 0) return null;
+  const local = facts.filter((fact) => LOCAL_FACT_KINDS.has(fact.kind));
+  const branche = facts.filter((fact) => fact.kind === "branche");
+  const rdap = facts.filter(
+    (fact) => fact.kind === "rdap" && fact.verification === "rdap_confirmed",
+  );
+  const website = facts.some((fact) => fact.kind === "website");
+  const status: DerivedPublicCard["status"] =
+    local.length > 0 || branche.length > 0
+      ? "lokaal_verbonden"
+      : rdap.length > 0
+        ? "geverifieerd"
+        : "gevonden";
+  const badges: HhhShortlistCompany["badges"] = [];
+  if (website) badges.push("website_bevestigd");
+  if (rdap.length > 0) badges.push("domein_geverifieerd");
+  if (hasStreetAddress(args.address ?? "", args.place ?? "")) badges.push("adres_aanwezig");
+  if (args.serviceMatched) badges.push("klus_match");
+  if (local.length > 0) badges.push("lokaal_verbonden");
+  if (branche.length > 0) badges.push("branche_lid");
+  if (rdap.length === 0 && local.length === 0 && branche.length === 0) {
+    badges.push("beperkt_bewijs");
+  }
+  if ((args.riskFlags ?? []).some((flag) => flag.trim())) badges.push("risicosignaal");
+  if (args.recommended) badges.push("aanbevolen");
+  const oldest = rdap.reduce((age, fact) => Math.max(age, domainAgeFromFact(fact)), 0);
+  const extraBands = rdap.length > 0 ? Math.max(0, Math.floor((oldest - 5) / 5)) : 0;
+  const rdapPoints = rdap.length > 0 ? 0.3 + Math.min(0.5, extraBands * 0.1) : 0;
+  const score = roundScore(
+    0.5 +
+      (website ? 0.3 : 0) +
+      rdapPoints +
+      (local.length > 0 ? 0.7 : 0) +
+      (branche.length > 0 ? 0.4 : 0) +
+      (args.serviceMatched ? 0.2 : 0) +
+      (badges.includes("adres_aanwezig") ? 0.1 : 0) -
+      (badges.includes("risicosignaal") ? 0.5 : 0),
+  );
+  const evidence = facts
+    .filter(
+      (fact) =>
+        LOCAL_FACT_KINDS.has(fact.kind) ||
+        fact.kind === "branche" ||
+        fact.kind === "professional",
+    )
+    .map((fact) => ({
+      kind: fact.kind,
+      sourceName: fact.sourceName,
+      url: fact.sourceUrl,
+      observedAt: fact.observedAt,
+    }));
+  return {
+    status,
+    badges: badges.slice(0, 8),
+    score,
+    sourceCount: Math.max(1, Math.min(FOUND_SOURCE_CAP, new Set(facts.map((fact) => fact.kind)).size)),
+    evidence,
+  };
 }
 
 export function cardFromFound(args: {
@@ -879,17 +1127,17 @@ export function cardFromFound(args: {
   place: string;
   tradeId: TradeId;
   observedAt: string;
-}): HhhShortlistCompany {
-  const localHits = publishedLocalHits(args.row);
-  const localConnection = localHits.length > 0;
-  const hosts = new Set(localHits.map((hit) => hit.host));
-  const sourceCount = Math.max(1, Math.min(FOUND_SOURCE_CAP, hosts.size || 1));
-  const badges: HhhShortlistCompany["badges"] = ["gevonden"];
-  if (args.row.jobFit) badges.push("klus_passend");
-  if (args.row.locationChecked) badges.push("vestiging_gecontroleerd");
-  if (localConnection) badges.push("lokaal_verbonden");
-  if (args.row.evidenceLevel === "limited") badges.push("beperkt_bewijs");
-  if ((args.row.riskFlags?.length ?? 0) > 0) badges.push("risicosignaal");
+}): HhhShortlistCompany | null {
+  const derived = derivePublicCard({
+    facts: foundFacts(args.row, args.observedAt),
+    website: args.row.website,
+    address: args.row.address,
+    place: args.place,
+    riskFlags: args.row.riskFlags,
+    serviceMatched: args.row.serviceMatch?.matched === true,
+    now: Date.parse(args.observedAt),
+  });
+  if (!derived) return null;
   return HhhShortlistCompanySchema.parse({
     id: args.id,
     name: args.row.name,
@@ -902,50 +1150,39 @@ export function cardFromFound(args: {
       : publicHttpUrl(args.row.contactUrl) ?? publicHttpUrl(args.row.website),
     tradeId: args.tradeId,
     tradeLabel: tradeLabel(args.tradeId),
-    status: localConnection
-      ? "lokaal_verbonden"
-      : args.row.listing === "geverifieerd"
-        ? "geverifieerd"
-        : "gevonden",
-    badges,
-    sourceCount,
-    score: sourceCount,
+    status: derived.status,
+    badges: derived.badges,
+    sourceCount: derived.sourceCount,
+    score: derived.score,
     matchNote: args.row.matchNote,
-    evidence: localHits.map((hit) => ({
-      kind: hit.kind,
-      sourceName: hit.sourceName,
-      url: hit.url,
-      observedAt: args.observedAt,
-    })),
+    evidence: derived.evidence,
   });
 }
 
 export function cardFromStoredFound(
-  company: FoundView,
+  company: FoundView & { address?: string },
   place: string,
+  now = Date.now(),
 ): HhhShortlistCompany | null {
   const trust = company.partnerTrust;
   if (!trust || trust.status !== "gevonden") return null;
   if (company.localAuthenticity?.verdict === "fake_local") return null;
   const trade = TradeIdSchema.safeParse(trust.tradeId);
   if (!trade.success) return null;
-  const facts = reviewedFacts(trust, company.website_url);
-  if (facts.length === 0) return null;
-  const local = localFacts(trust, company.website_url);
-  const professional = facts.filter((fact) => fact.kind === "professional");
-  const hosts = new Set(
-    local.map((fact) => websiteHost(fact.sourceUrl)).filter((host): host is string => Boolean(host)),
+  const facts = cacheableFacts(trust, company.website_url, now);
+  const derived = derivePublicCard({
+    facts,
+    website: company.website_url,
+    address: company.address,
+    place,
+    serviceMatched: trust.serviceMatch?.matched === true,
+    recommended: Boolean(trust.recommendedAt),
+    now,
+  });
+  if (!derived) return null;
+  const proof = facts.filter(
+    (fact) => LOCAL_FACT_KINDS.has(fact.kind) || fact.kind === "branche" || fact.kind === "professional",
   );
-  const sourceCount = Math.max(1, Math.min(FOUND_SOURCE_CAP, hosts.size || 1));
-  const badges: HhhShortlistCompany["badges"] = [
-    "gevonden",
-    "klus_passend",
-    "vestiging_gecontroleerd",
-  ];
-  if (local.length > 0) badges.push("lokaal_verbonden");
-  if (professional.length > 0) badges.push("professioneel_aangesloten");
-  if (local.length === 0 && professional.length === 0) badges.push("beperkt_bewijs");
-  if (trust.recommendedAt) badges.push("aanbevolen");
   return HhhShortlistCompanySchema.parse({
     id: company.id,
     name: company.name,
@@ -956,26 +1193,50 @@ export function cardFromStoredFound(
     contactUrl: company.email?.trim() ? undefined : publicHttpUrl(company.website_url),
     tradeId: trade.data,
     tradeLabel: tradeLabel(trade.data),
-    status: local.length > 0 ? "lokaal_verbonden" : "gevonden",
-    badges,
-    sourceCount,
-    score: sourceCount,
-    matchNote: storedMatchNote(trust, local.length > 0 ? local : facts),
-    evidence: local.map((fact) => ({
-      kind: fact.kind,
-      sourceName: fact.sourceName,
-      url: fact.sourceUrl,
-      observedAt: fact.observedAt,
-    })),
+    status: derived.status,
+    badges: derived.badges,
+    sourceCount: derived.sourceCount,
+    score: derived.score,
+    matchNote: storedMatchNote(trust, proof.length > 0 ? proof : facts),
+    evidence: derived.evidence,
   });
 }
 
 export function foundFacts(row: GeminiFoundCompany, observedAt: string): PartnerFact[] {
-  return row.hits.map((hit) => ({
+  const facts: PartnerFact[] = row.hits.map((hit) => ({
     kind: hit.kind === "search" ? "search" : hit.kind,
     sourceUrl: hit.url,
     sourceName: hit.sourceName,
     observedAt,
     expiresAt: factExpiry(observedAt),
+    verification: hit.kind === "search" ? ("model_claim" as const) : ("page_fetched" as const),
+    ...(hit.relation ? { claim: hit.relation } : {}),
+    ...(hit.extra ? { extra: hit.extra } : {}),
   }));
+  const website = canonicalWebsite(row.website);
+  if (website) {
+    facts.push({
+      kind: "website",
+      sourceUrl: website,
+      sourceName: row.name,
+      observedAt,
+      expiresAt: factExpiry(observedAt),
+      verification: "page_fetched",
+      claim: "homepage gelezen, naam aanwezig",
+    });
+  }
+  const host = website ? websiteHost(website) : null;
+  if (host && row.domainAgeYears != null && row.domainAgeYears >= FOUND_MIN_DOMAIN_YEARS) {
+    facts.push({
+      kind: "rdap",
+      sourceUrl: `https://rdap.org/domain/${host}`,
+      sourceName: "rdap.org",
+      observedAt,
+      expiresAt: factExpiry(observedAt),
+      verification: "rdap_confirmed",
+      claim: "domeinleeftijd bevestigd",
+      extra: { domainAgeYears: row.domainAgeYears },
+    });
+  }
+  return facts;
 }

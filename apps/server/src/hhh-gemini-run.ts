@@ -6,34 +6,36 @@ import {
   GeminiEvidenceResultSchema,
   GeminiLandscapeSchema,
   GeminiReviewSchema,
-  acceptLocalPage,
-  annotateFoundReview,
+  applyReviewDecision,
   applyShortlistGates,
-  attachVerifiedLocalHits,
   cardFromFound,
   cardFromStoredFound,
-  citedLocalHits,
+  companyNeedsReview,
   domainAgeYears,
+  dropWithoutProof,
   foldTradeLabel,
   lookupFoundOutcome,
   publicHttpUrl,
   registrationMillis,
+  rosterOptOutKeys,
   selectFreshFound,
   tradeLabel,
   websiteHost,
   type GeminiFoundCompany,
   type GeminiCandidate,
-  type GeminiCheck,
   type GeminiEvidenceResult,
   type GeminiLandscape,
   type GeminiReview,
   type GeminiUsage,
   type HhhPublicShortlist,
-  type LocalHit,
+  type LocalOrganizationSeed,
+  type RosterMembership,
   type TradeId,
 } from "@h3-trust/schema";
-import { checkLocalMentions, findLocalCompanies, reviewGeminiCompanies } from "./hhh-gemini-search.js";
-import { fetchPage, pageBlocked } from "./address-search-fetch.js";
+import { findLocalCompanies, reviewGeminiCompanies } from "./hhh-gemini-search.js";
+import { loadPlaceRoster, readPlaceRoster, updatePlaceRoster } from "./place-roster.js";
+import { confirmPointers } from "./hhh-verify.js";
+import { fetchPage } from "./address-search-fetch.js";
 import { fillCandidateContacts, screenCandidateSites } from "./site-contact.js";
 import { getPartnerJob, isShortlistResult, savePartnerJob } from "./hhh-shortlist-jobs.js";
 import {
@@ -71,6 +73,22 @@ type GeminiPayload = {
   tradeId: TradeId;
   elementCodes: string[];
   jobText: string;
+  strictServiceMatch: boolean;
+  context?: {
+    placeLabel: string;
+    postcode4?: string;
+    gemeente?: string;
+    woonplaats?: string;
+    lat: number;
+    lon: number;
+    tradeId: string;
+    tradeLabel: string;
+    elementCodes: string[];
+    jobText: string;
+    serviceKeywords: string[];
+  };
+  rosterFresh?: boolean;
+  rosterOrganizations?: number;
   stage: GeminiStage;
   /** Set when the job is created. The three-minute clock starts here. */
   startedAt?: string;
@@ -85,6 +103,9 @@ type GeminiPayload = {
   drops: string[];
   findSkips: string[];
   findRaw?: string;
+  findAttempts: number;
+  findCitations: string[];
+  localOrganizations: LocalOrganizationSeed[];
   fromCache: boolean;
   progress: string[];
   lastError?: string;
@@ -92,6 +113,47 @@ type GeminiPayload = {
 
 function asString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function readContext(value: unknown): GeminiPayload["context"] {
+  if (!value || typeof value !== "object") return undefined;
+  const row = value as Record<string, unknown>;
+  const tradeId = asString(row.tradeId);
+  const placeLabel = asString(row.placeLabel);
+  if (!tradeId || !placeLabel) return undefined;
+  return {
+    placeLabel,
+    postcode4: asString(row.postcode4),
+    gemeente: asString(row.gemeente),
+    woonplaats: asString(row.woonplaats),
+    lat: typeof row.lat === "number" ? row.lat : 0,
+    lon: typeof row.lon === "number" ? row.lon : 0,
+    tradeId,
+    tradeLabel: asString(row.tradeLabel) ?? tradeLabel(tradeId),
+    elementCodes: Array.isArray(row.elementCodes)
+      ? row.elementCodes.filter((code): code is string => typeof code === "string").slice(0, 12)
+      : [],
+    jobText: asString(row.jobText) ?? "",
+    serviceKeywords: Array.isArray(row.serviceKeywords)
+      ? row.serviceKeywords
+          .filter((word): word is string => typeof word === "string")
+          .slice(0, 12)
+      : [],
+  };
+}
+
+function readOrganizations(value: unknown): LocalOrganizationSeed[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const row = item as Record<string, unknown>;
+    const name = asString(row.name);
+    const url = asString(row.url);
+    const kind = asString(row.kind);
+    if (!name || !url) return [];
+    if (kind !== "ov" && kind !== "sport" && kind !== "festivity" && kind !== "branche") return [];
+    return [{ name, url, kind, publicPage: asString(row.publicPage) ?? url }];
+  });
 }
 
 function readCandidates(value: unknown): GeminiCandidate[] {
@@ -169,6 +231,11 @@ export function readGeminiPayload(raw: Record<string, unknown>): GeminiPayload |
       ? raw.elementCodes.filter((code): code is string => typeof code === "string")
       : [],
     jobText: asString(raw.jobText) ?? "",
+    strictServiceMatch: raw.strictServiceMatch === true,
+    context: readContext(raw.context),
+    rosterFresh: raw.rosterFresh === true ? true : raw.rosterFresh === false ? false : undefined,
+    rosterOrganizations:
+      typeof raw.rosterOrganizations === "number" ? raw.rosterOrganizations : undefined,
     stage,
     startedAt: asString(raw.startedAt),
     lock: asString(raw.lock),
@@ -193,6 +260,11 @@ export function readGeminiPayload(raw: Record<string, unknown>): GeminiPayload |
           .slice(0, 12)
       : [],
     findRaw: asString(raw.findRaw)?.slice(0, 500),
+    findAttempts: typeof raw.findAttempts === "number" && raw.findAttempts > 0 ? raw.findAttempts : 0,
+    findCitations: Array.isArray(raw.findCitations)
+      ? raw.findCitations.filter((item): item is string => typeof item === "string").slice(0, 20)
+      : [],
+    localOrganizations: readOrganizations(raw.localOrganizations),
     fromCache: raw.fromCache === true,
     progress: Array.isArray(raw.progress)
       ? raw.progress.filter((item): item is string => typeof item === "string").slice(-30)
@@ -266,13 +338,28 @@ async function storedCards(
 
 async function lookup(
   store: Store,
+  admin: SupabaseClient,
   payload: GeminiPayload,
   setPublic: (result: HhhPublicShortlist) => void,
 ): Promise<"continue" | "ready"> {
+  if (payload.postcode4) {
+    const roster = await readPlaceRoster(admin, payload.postcode4);
+    payload.rosterFresh = roster.fresh;
+    payload.rosterOrganizations = roster.organizations;
+    note(
+      payload,
+      roster.fresh
+        ? `Place roster is fresh with ${roster.organizations} organisations.`
+        : "No fresh place roster.",
+    );
+  }
   let cards: HhhPublicShortlist["companies"] = [];
   try {
     const companies = await loadFoundCompaniesForPlace(store, placeQuery(payload));
-    const fresh = selectFreshFound(companies, placeQuery(payload));
+    const fresh = selectFreshFound(companies, placeQuery(payload)).filter(
+      (company) =>
+        !payload.strictServiceMatch || company.partnerTrust?.serviceMatch?.matched === true,
+    );
     const filledEmails = await fillStoredContacts(store, fresh);
     if (filledEmails > 0) {
       note(payload, `Site contact filled ${filledEmails} stored public email${filledEmails === 1 ? "" : "s"}.`);
@@ -281,6 +368,7 @@ async function lookup(
       const card = cardFromStoredFound(company, payload.placeLabel);
       return card ? [card] : [];
     });
+    cards.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, "nl"));
   } catch {
     note(payload, "Stored companies could not be read. Starting live candidate discovery.");
     payload.stage = "find";
@@ -319,15 +407,16 @@ function cardsForPartner(
   tradeId: TradeId,
 ): HhhPublicShortlist {
   const observedAt = new Date().toISOString();
-  const cards = rows.map((row) =>
-    cardFromFound({
+  const cards = rows.flatMap((row) => {
+    const card = cardFromFound({
       id: randomUUID(),
       row,
       place,
       tradeId,
       observedAt,
-    }),
-  );
+    });
+    return card ? [card] : [];
+  });
   return HhhPublicShortlistSchema.parse({
     fromCache: false,
     companies: publishCards(cards),
@@ -354,47 +443,80 @@ function searchExpired(payload: GeminiPayload): boolean {
   return Number.isFinite(start) && Date.now() - start > SEARCH_BUDGET_MS;
 }
 
-type FindCompanies = typeof findLocalCompanies;
+type FindResult = Awaited<ReturnType<typeof findLocalCompanies>>;
+type FindCompanies = (args: {
+  tradeLabel: string;
+  jobText: string;
+  place: string;
+  serviceKeywords?: readonly string[];
+  broaden?: boolean;
+}) => Promise<
+  Omit<FindResult, "citations" | "organizations"> & {
+    citations?: string[];
+    organizations?: LocalOrganizationSeed[];
+  }
+>;
 type ScreenSites = typeof screenCandidateSites;
 type ReviewCompanies = typeof reviewGeminiCompanies;
 
-/** One model call. The site check and the review each get their own invocation. */
+/** Find, then one broader retry in the same slice when the first list is empty. */
 async function findOnly(payload: GeminiPayload, findCompanies: FindCompanies): Promise<boolean> {
-  const tries = payload.progress.filter((line) => line.startsWith("Searching the live web")).length;
-  if (tries >= 2) {
+  const start = payload.findAttempts ?? 0;
+  if (start >= 2) {
     payload.found = [];
     payload.stage = "done";
     note(payload, "Live search was started twice and did not finish.");
     return true;
   }
-  note(payload, "Searching the live web for local companies.");
-  const found = await findCompanies({
-    tradeLabel: tradeLabel(payload.tradeId),
-    jobText: payload.jobText,
-    place: searchPlace(payload),
-  });
-  addUsage(payload, found.usage);
-  payload.candidates = found.companies;
-  payload.findSkips = found.skipped;
-  payload.findRaw = found.raw || undefined;
-  note(
-    payload,
-    found.parsed
-      ? `Find step kept ${found.companies.length} companies${found.skipped.length ? `, skipped ${found.skipped.length}` : ""}.`
-      : "Find step reply was not usable JSON.",
-  );
-  noteCutOff(payload, "Find", found.cutOff);
+  for (let attempt = start; attempt < 2; attempt += 1) {
+    payload.findAttempts = attempt + 1;
+    note(
+      payload,
+      attempt === 0
+        ? "Searching the live web for local companies."
+        : "The previous attempt found nothing usable. Searching more broadly in the region.",
+    );
+    const found = await findCompanies({
+      tradeLabel: tradeLabel(payload.tradeId),
+      jobText: payload.jobText,
+      place: searchPlace(payload),
+      serviceKeywords: payload.context?.serviceKeywords ?? [],
+      broaden: attempt > 0,
+    });
+    addUsage(payload, found.usage);
+    payload.candidates = found.companies;
+    payload.findSkips = found.skipped;
+    payload.findRaw = found.raw || undefined;
+    payload.findCitations = found.citations ?? [];
+    payload.localOrganizations = found.organizations ?? [];
+    note(
+      payload,
+      found.parsed
+        ? `Find step kept ${found.companies.length} companies${found.skipped.length ? `, skipped ${found.skipped.length}` : ""}.`
+        : "Find step reply was not usable JSON.",
+    );
+    noteCutOff(payload, "Find", found.cutOff);
+    if (payload.candidates.length > 0) break;
+  }
   if (payload.candidates.length === 0) {
     payload.found = [];
     payload.stage = "done";
     return true;
   }
-  payload.stage = "check";
   return false;
 }
 
-async function checkSites(payload: GeminiPayload, screenSites: ScreenSites): Promise<boolean> {
-  const screened = await screenSites(payload.candidates, payload.evidence);
+/** Site, domain age and pointer pages. A firm stays only with a verified fact. */
+async function verifyCandidates(
+  admin: SupabaseClient,
+  payload: GeminiPayload,
+  screenSites: ScreenSites,
+  readAge: ReadDomainAge,
+  fetchMention: FetchMention,
+): Promise<boolean> {
+  const screened = await screenSites(payload.candidates, payload.evidence, fetchPage, {
+    keywords: payload.context?.serviceKeywords ?? [],
+  });
   payload.candidates = screened.candidates;
   payload.drops = [...payload.drops, ...screened.drops];
   if (screened.filled > 0 || screened.contactOnly > 0) {
@@ -403,14 +525,33 @@ async function checkSites(payload: GeminiPayload, screenSites: ScreenSites): Pro
       `Site contact filled ${screened.filled} public email${screened.filled === 1 ? "" : "s"} and left ${screened.contactOnly} contact page${screened.contactOnly === 1 ? "" : "s"}.`,
     );
   }
-  if (payload.candidates.length === 0) {
-    payload.found = [];
+  const roster = payload.postcode4
+    ? await loadPlaceRoster(admin, payload.postcode4, true)
+    : null;
+  payload.candidates = await confirmPointers(
+    payload.candidates,
+    rosterOptOutKeys(roster),
+    fetchMention,
+  );
+  const gatedEmpty = await gateCandidates(payload, readAge);
+  if (!gatedEmpty) {
+    const proved = dropWithoutProof(payload.found);
+    payload.drops = [...payload.drops, ...proved.dropped];
+    payload.found = proved.kept;
+    payload.candidates = proved.kept;
+  }
+  if (payload.found.length === 0) {
     payload.stage = "done";
-    note(payload, "No company site confirmed the name.");
+    note(payload, "No company kept a verified fact.");
     return true;
   }
-  note(payload, `${payload.candidates.length} company sites confirmed. Ready for review.`);
-  payload.stage = "review";
+  const doubt = payload.found.filter((company) => companyNeedsReview(company)).length;
+  note(
+    payload,
+    doubt > 0
+      ? `${payload.found.length} companies have a verified fact. ${doubt} still need a review.`
+      : `${payload.found.length} companies have a verified fact.`,
+  );
   return false;
 }
 
@@ -421,7 +562,6 @@ export function candidateBatches(
 }
 
 type ReadDomainAge = (host: string) => Promise<number | null>;
-type CheckMentions = typeof checkLocalMentions;
 type FetchMention = (
   url: string,
 ) => Promise<{ url: string; ok: boolean; status: number; html: string; text: string }>;
@@ -495,15 +635,16 @@ function provisionalList(
   remembered: HhhPublicShortlist["companies"],
 ): HhhPublicShortlist {
   const observedAt = new Date().toISOString();
-  const fresh = payload.found.map((row) =>
-    cardFromFound({
+  const fresh = payload.found.flatMap((row) => {
+    const card = cardFromFound({
       id: randomUUID(),
       row,
       place: payload.placeLabel,
       tradeId: payload.tradeId,
       observedAt,
-    }),
-  );
+    });
+    return card ? [card] : [];
+  });
   return HhhPublicShortlistSchema.parse({
     fromCache: false,
     companies: publishCards([...fresh, ...remembered]),
@@ -534,76 +675,60 @@ async function finishWithoutNewFirms(
   };
 }
 
+function rosterMemberships(rows: readonly GeminiFoundCompany[]): RosterMembership[] {
+  const out: RosterMembership[] = [];
+  for (const row of rows) {
+    for (const hit of row.hits) {
+      if (
+        hit.kind !== "local_org" &&
+        hit.kind !== "branche" &&
+        hit.kind !== "ov" &&
+        hit.kind !== "sport" &&
+        hit.kind !== "festivity"
+      ) {
+        continue;
+      }
+      out.push({
+        orgUrl: hit.url,
+        companyName: row.name,
+        role: /sponsor/i.test(hit.relation) ? "sponsor" : "member",
+      });
+    }
+  }
+  return out;
+}
+
+/** Ask the model only about firms with a risk flag or thin evidence. A hard reason removes them. */
 async function review(payload: GeminiPayload, reviewCompanies: ReviewCompanies): Promise<void> {
+  const doubtful = payload.found.filter((company) => companyNeedsReview(company));
+  if (doubtful.length === 0) {
+    note(payload, "No doubtful company. Skipping review.");
+    return;
+  }
   try {
     const result = await reviewCompanies({
       place: payload.placeLabel,
       tradeLabel: tradeLabel(payload.tradeId),
       jobText: payload.jobText,
-      candidates: payload.candidates,
+      candidates: doubtful,
       evidence: payload.evidence,
     });
     payload.review = result.review;
     addUsage(payload, result.usage);
     noteCutOff(payload, "Review", result.cutOff);
-    payload.found = annotateFoundReview(payload.found, payload.review);
+    const decided = applyReviewDecision(payload.found, payload.review);
+    payload.drops = [...payload.drops, ...decided.dropped];
+    payload.found = decided.kept;
+    payload.candidates = decided.kept;
     note(
       payload,
-      `Review noted ${payload.found.length} companies. Token total: ${payload.tokenUsage.totalTokens}.`,
+      decided.dropped.length
+        ? `Review kept ${decided.kept.length} companies and dropped ${decided.dropped.length}.`
+        : `Review kept ${decided.kept.length} companies.`,
     );
   } catch {
     note(payload, "Review did not finish. Keeping the published companies.");
   }
-  payload.stage = "mentions";
-}
-
-async function mention(
-  payload: GeminiPayload,
-  checkMentions: CheckMentions,
-  fetchMention: FetchMention,
-): Promise<void> {
-  try {
-    const check: GeminiCheck = await checkMentions({
-      place: payload.placeLabel,
-      tradeLabel: tradeLabel(payload.tradeId),
-      companies: payload.found,
-    });
-    const verified: { name: string; hits: LocalHit[] }[] = [];
-    for (const company of payload.found) {
-      const accepted: LocalHit[] = [];
-      for (const hit of citedLocalHits(company, check)) {
-        try {
-          const page = await fetchMention(hit.url);
-          if (
-            !page.ok ||
-            pageBlocked(page.url || hit.url, page.status, page.html, page.text)
-          ) {
-            continue;
-          }
-          if (
-            !acceptLocalPage({
-              companyName: company.name,
-              ownHost: websiteHost(company.website) ?? "",
-              url: hit.url,
-              text: page.text,
-            })
-          ) {
-            continue;
-          }
-          accepted.push(hit);
-        } catch {
-          continue;
-        }
-      }
-      verified.push({ name: company.name, hits: accepted });
-    }
-    payload.found = attachVerifiedLocalHits(payload.found, verified);
-    const proved = verified.filter((item) => item.hits.length > 0).length;
-    note(payload, `Local pages confirmed for ${proved} companies.`);
-  } catch {
-    note(payload, "Local mention check did not finish. Companies stay without a local badge.");
-  }
-  payload.stage = "store";
 }
 
 async function rememberedCards(
@@ -675,15 +800,14 @@ async function storeFound(
   const fresh = payload.found.flatMap((row) => {
     const id = stored.ids.get(row.name);
     if (!id) return [];
-    return [
-      cardFromFound({
-        id,
-        row,
-        place: payload.placeLabel,
-        tradeId: payload.tradeId,
-        observedAt,
-      }),
-    ];
+    const card = cardFromFound({
+      id,
+      row,
+      place: payload.placeLabel,
+      tradeId: payload.tradeId,
+      observedAt,
+    });
+    return card ? [card] : [];
   });
   const companies = publishCards([...fresh, ...remembered]);
   payload.stage = "done";
@@ -709,6 +833,14 @@ async function commitSearchResult(
   });
   if (!persistFound) return sealed;
   try {
+    const rosterOk = await updatePlaceRoster(args.admin, {
+      postcode4: payload.postcode4,
+      gemeente: payload.gemeente,
+      placeLabel: payload.placeLabel,
+      seeds: payload.localOrganizations,
+      memberships: rosterMemberships(payload.found),
+    });
+    if (!rosterOk) note(payload, "Place roster was not updated.");
     let stored = sealed;
     await storeFound({ store: args.store, cells: args.cells }, payload, (next) => {
       stored = next;
@@ -724,7 +856,10 @@ async function commitSearchResult(
     return stored;
   } catch (err) {
     const message = err instanceof Error ? err.message : "Storing the firms failed";
-    note(payload, `The company list is saved for HandyHouseHelp. ${message}`);
+    note(
+      payload,
+      `Saving the companies failed. The next request has to search live again. ${message}`,
+    );
     payload.stage = "done";
     payload.lock = undefined;
     payload.lockAt = undefined;
@@ -777,7 +912,6 @@ export async function runGeminiFoundSlice(args: {
   screenSites?: ScreenSites;
   reviewCompanies?: ReviewCompanies;
   readDomainAge?: ReadDomainAge;
-  checkMentions?: CheckMentions;
   fetchMention?: FetchMention;
 }): Promise<{ continue: boolean; lock?: string }> {
   const job = await getPartnerJob(args.admin, args.jobId);
@@ -824,16 +958,21 @@ export async function runGeminiFoundSlice(args: {
     const screenSites = args.screenSites ?? screenCandidateSites;
     const reviewCompanies = args.reviewCompanies ?? reviewGeminiCompanies;
     const readAge = args.readDomainAge ?? readDomainAge;
-    const checkMentions = args.checkMentions ?? checkLocalMentions;
-    const fetchMention = args.fetchMention ?? fetchPage;
+    const fetchMention = args.fetchMention ?? ((url: string) => fetchPage(url, 8000));
     let outcome: "continue" | "ready" | "no_results" = "continue";
     const siteStage =
       payload.stage === "check" ||
       payload.stage === "sources" ||
       payload.stage === "candidateEvidence" ||
       payload.stage === "sourceCandidates";
+    const publishVerified = async (): Promise<void> => {
+      publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
+      const doubt = payload.found.some((company) => companyNeedsReview(company));
+      payload.stage = doubt ? "review" : "store";
+      note(payload, `Publishing ${publicResult.companies.length} companies.`);
+    };
     if (payload.stage === "lookup") {
-      outcome = await lookup(args.store, payload, (next) => {
+      outcome = await lookup(args.store, args.admin, payload, (next) => {
         publicResult = next;
       });
     } else if (payload.stage === "find" || (payload.stage === "sources" && payload.candidates.length === 0)) {
@@ -842,22 +981,29 @@ export async function runGeminiFoundSlice(args: {
         const settled = await finishWithoutNewFirms(args.store, payload);
         publicResult = settled.result;
         outcome = settled.outcome;
+      } else {
+        const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
+        if (none) {
+          const settled = await finishWithoutNewFirms(args.store, payload);
+          publicResult = settled.result;
+          outcome = settled.outcome;
+        } else {
+          await publishVerified();
+        }
       }
     } else if (siteStage) {
-      const finished = await checkSites(payload, screenSites);
-      if (finished || (await gateCandidates(payload, readAge))) {
+      const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
+      if (none) {
         const settled = await finishWithoutNewFirms(args.store, payload);
         publicResult = settled.result;
         outcome = settled.outcome;
       } else {
-        publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
-        payload.stage = "review";
-        note(payload, `Publishing ${publicResult.companies.length} companies before review.`);
+        await publishVerified();
       }
     } else if (payload.stage === "review") {
       if (payload.found.length === 0 && payload.candidates.length > 0) {
-        const empty = await gateCandidates(payload, readAge);
-        if (!empty) {
+        const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
+        if (!none) {
           publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
         }
       }
@@ -867,10 +1013,20 @@ export async function runGeminiFoundSlice(args: {
         outcome = settled.outcome;
       } else {
         await review(payload, reviewCompanies);
+        if (payload.found.length === 0) {
+          const settled = await finishWithoutNewFirms(args.store, payload);
+          publicResult = settled.result;
+          outcome = settled.outcome;
+        } else {
+          publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
+          payload.stage = "store";
+          outcome = "ready";
+        }
       }
     } else if (payload.stage === "mentions") {
-      await mention(payload, checkMentions, fetchMention);
       publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
+      payload.stage = "store";
+      outcome = "ready";
     } else if (payload.stage === "store") {
       publicResult = publishHeld(payload);
       outcome = "ready";

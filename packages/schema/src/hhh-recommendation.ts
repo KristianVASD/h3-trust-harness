@@ -324,8 +324,8 @@ export function acceptLocalPage(args: {
 }): boolean {
   const host = websiteHost(args.url);
   const own = args.ownHost.replace(/^www\./i, "").toLowerCase();
-  if (!host || !own) return false;
-  if (host === own || host.endsWith(`.${own}`)) return false;
+  if (!host) return false;
+  if (own && (host === own || host.endsWith(`.${own}`))) return false;
   if (nationalDirectoryHost(host)) return false;
   if (!args.text.trim()) return false;
   return companyNameOnPage(args.companyName, args.text);

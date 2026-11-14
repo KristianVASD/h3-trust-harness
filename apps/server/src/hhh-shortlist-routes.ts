@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Hono } from "hono";
 import type { SupabaseClient } from "@supabase/supabase-js";
-import { HhhRecommendationRequestSchema, HhhRecommendationResultSchema, HhhShortlistRequestSchema } from "@h3-trust/schema";
+import {
+  buildShortlistContext,
+  HhhRecommendationRequestSchema,
+  HhhRecommendationResultSchema,
+  HhhShortlistRequestSchema,
+} from "@h3-trust/schema";
 import type { Store } from "@h3-trust/store";
 import { geocodeCached } from "./address-search-job.js";
 import { isAdmin, type AppVariables } from "./auth.js";
@@ -208,20 +213,33 @@ export function registerHhhShortlistRoutes(
       if (!geo) return c.json({ error: `No PDOK hit for “${query}”` }, 400);
       const placeLabel =
         geo.woonplaats || geo.gemeente || input.gemeente || input.postcode4 || geo.label;
+      const context = buildShortlistContext({
+        placeLabel,
+        postcode4: input.postcode4 ?? geo.postcode4,
+        gemeente: input.gemeente ?? geo.gemeente,
+        woonplaats: geo.woonplaats,
+        lat: geo.lat,
+        lon: geo.lon,
+        tradeId: input.tradeId,
+        elementCodes: input.elementCodes,
+        jobText: input.jobText ?? "",
+      });
       const job = await insertPartnerJob(deps.admin, {
         id: randomUUID(),
         requestId: input.requestId,
         payload: {
           requestId: input.requestId,
-          postcode4: input.postcode4 ?? geo.postcode4,
-          gemeente: input.gemeente ?? geo.gemeente,
-          woonplaats: geo.woonplaats,
-          placeLabel,
-          lat: geo.lat,
-          lon: geo.lon,
-          tradeId: input.tradeId,
-          elementCodes: input.elementCodes,
-          jobText: input.jobText ?? "",
+          postcode4: context.postcode4,
+          gemeente: context.gemeente,
+          woonplaats: context.woonplaats,
+          placeLabel: context.placeLabel,
+          lat: context.lat,
+          lon: context.lon,
+          tradeId: context.tradeId,
+          elementCodes: context.elementCodes,
+          jobText: context.jobText,
+          strictServiceMatch: input.strictServiceMatch === true,
+          context,
           route: "gemini-found",
           stage: "lookup",
           startedAt: new Date().toISOString(),

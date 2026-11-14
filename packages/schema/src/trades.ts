@@ -92,6 +92,42 @@ export function tradeLabel(id: string): string {
   return tradeById(id)?.label ?? id;
 }
 
+const SERVICE_KEYWORD_CAP = 12;
+
+function pushKeyword(out: string[], seen: Set<string>, value: string, minLength: number): void {
+  const folded = foldTradeLabel(value);
+  if (folded.length < minLength || seen.has(folded) || out.length >= SERVICE_KEYWORD_CAP) return;
+  seen.add(folded);
+  out.push(folded);
+}
+
+/**
+ * Words from the job, the element codes, and the aliases of the specialisation
+ * those codes name. The find step can read the same list later.
+ */
+export function serviceKeywords(args: {
+  tradeId: string;
+  jobText: string;
+  elementCodes: readonly string[];
+}): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const token of foldTradeLabel(args.jobText).split(" ")) {
+    pushKeyword(out, seen, token, 4);
+  }
+  const trade = tradeById(args.tradeId);
+  for (const code of args.elementCodes) {
+    pushKeyword(out, seen, code, 1);
+    const folded = foldTradeLabel(code);
+    const spec = trade?.specialisations.find((item) =>
+      [item.id, ...item.aliases].some((name) => foldTradeLabel(name) === folded),
+    );
+    if (!spec) continue;
+    for (const alias of spec.aliases) pushKeyword(out, seen, alias, 1);
+  }
+  return out;
+}
+
 /** Every trade id this pack subsector (or free-text) belongs to. */
 export function tradeIdsForPackLabel(subsector: string): TradeId[] {
   const folded = foldTradeLabel(subsector);

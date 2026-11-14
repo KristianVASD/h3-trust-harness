@@ -15,7 +15,7 @@ import { fetchPage, pageBlocked, type FetchedPage } from "./address-search-fetch
 
 type PageFetch = (url: string, timeoutMs?: number) => Promise<FetchedPage>;
 
-const PAGE_TIMEOUT_MS = 5000;
+const PAGE_TIMEOUT_MS = 8000;
 const MAX_PAGES = 3;
 const CONCURRENCY = 4;
 const LEAD_HOST = /(?:^|\.)(?:werkspot|trustoo|zoofy|vergelijk)\.nl$/i;
@@ -126,17 +126,113 @@ export async function fillCandidateContacts(
   return { candidates: next, filled, contactOnly };
 }
 
-/** One homepage read per firm. A lead site, a closed site, or a page without the company name stays out. */
+/** A job word on the homepage. The snippet is the surrounding text, at most 200 characters. */
+export function matchServiceKeywords(
+  text: string,
+  keywords: readonly string[],
+): { matched: boolean; snippet: string | null; keywordsChecked: string[] } {
+  const checked = keywords.map((word) => word.trim()).filter(Boolean).slice(0, 12);
+  const hay = foldTradeLabel(text);
+  for (const word of checked) {
+    const needle = foldTradeLabel(word);
+    if (!needle || !hay.includes(needle)) continue;
+    const at = text.toLowerCase().indexOf(word.toLowerCase());
+    const start = at >= 0 ? Math.max(0, at - 60) : 0;
+    const snippet = text
+      .slice(start, start + 200)
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 200);
+    return { matched: true, snippet: snippet || null, keywordsChecked: checked };
+  }
+  return { matched: false, snippet: null, keywordsChecked: checked };
+}
+
+/** KvK followed by eight digits on the company page. */
+export function readKvkNumber(text: string): string | undefined {
+  const match = text.match(/\bkvk\b[^0-9]{0,16}(\d{8})\b/i);
+  return match?.[1];
+}
+
+function ldNodes(value: unknown, out: Record<string, unknown>[]): void {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) ldNodes(item, out);
+    return;
+  }
+  const row = value as Record<string, unknown>;
+  out.push(row);
+  if (Array.isArray(row["@graph"])) ldNodes(row["@graph"], out);
+}
+
+/** JSON-LD LocalBusiness address and phone, used only to fill an empty field. */
+export function readLocalBusiness(html: string): { address?: string; phone?: string } {
+  const found: { address?: string; phone?: string } = {};
+  const blocks = html.matchAll(
+    /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi,
+  );
+  for (const block of blocks) {
+    let data: unknown;
+    try {
+      data = JSON.parse(block[1] ?? "");
+    } catch {
+      continue;
+    }
+    const nodes: Record<string, unknown>[] = [];
+    ldNodes(data, nodes);
+    for (const node of nodes) {
+      const type = node["@type"];
+      const types = (Array.isArray(type) ? type : [type]).filter(
+        (item): item is string => typeof item === "string",
+      );
+      if (!types.some((item) => /localbusiness|organization/i.test(item))) continue;
+      if (!found.phone && typeof node.telephone === "string" && node.telephone.trim()) {
+        found.phone = node.telephone.trim();
+      }
+      const address = node.address;
+      if (!found.address && address && typeof address === "object") {
+        const row = address as Record<string, unknown>;
+        const street = typeof row.streetAddress === "string" ? row.streetAddress.trim() : "";
+        const postal = typeof row.postalCode === "string" ? row.postalCode.trim() : "";
+        const city = typeof row.addressLocality === "string" ? row.addressLocality.trim() : "";
+        const joined = [street, postal, city].filter(Boolean).join(", ");
+        if (joined) found.address = joined;
+      }
+    }
+  }
+  return found;
+}
+
+function pageNotes(
+  candidate: GeminiCandidate,
+  page: FetchedPage,
+  keywords: readonly string[],
+): GeminiCandidate {
+  let next = candidate;
+  if (keywords.length > 0) {
+    next = { ...next, serviceMatch: matchServiceKeywords(page.text, keywords) };
+  }
+  const kvkNumber = readKvkNumber(`${page.text}\n${page.html}`);
+  if (kvkNumber) next = { ...next, kvkNumber };
+  const business = readLocalBusiness(page.html);
+  if (business.address && !next.address.trim()) next = { ...next, address: business.address };
+  if (business.phone && !next.phone.trim()) next = { ...next, phone: business.phone };
+  return next;
+}
+
+/** One homepage read per firm. A missing site stays, with an empty website. A page without the name does not. */
 export async function screenCandidateSites(
   candidates: readonly GeminiCandidate[],
   evidence: GeminiEvidenceResult,
   fetchImpl: PageFetch = fetchPage,
+  options?: { keywords?: readonly string[] },
 ): Promise<{
   candidates: GeminiCandidate[];
   drops: string[];
   filled: number;
   contactOnly: number;
 }> {
+  const keywords = options?.keywords ?? [];
   const judged = await mapPool(candidates, CONCURRENCY, async (candidate) => {
     const host = websiteHost(candidate.website);
     const home = publicHttpUrl(candidate.website);
@@ -144,16 +240,16 @@ export async function screenCandidateSites(
       return { drop: `${candidate.name}: lead site` as string | undefined, home, page: null as FetchedPage | null, candidate };
     }
     if (!host || !home) {
-      return { drop: `${candidate.name}: site did not load`, home, page: null, candidate };
+      return { drop: undefined, home, page: null, candidate: { ...candidate, website: "" } };
     }
     const page = await fetchImpl(home, PAGE_TIMEOUT_MS).catch(() => null);
     if (!page || !page.ok || pageBlocked(home, page.status, page.html, page.text)) {
-      return { drop: `${candidate.name}: site did not load`, home, page: null, candidate };
+      return { drop: undefined, home, page: null, candidate: { ...candidate, website: "" } };
     }
     if (!companyNameOnPage(candidate.name, page.text)) {
       return { drop: `${candidate.name}: name not on the company site`, home, page: null, candidate };
     }
-    return { drop: undefined, home, page, candidate };
+    return { drop: undefined, home, page, candidate: pageNotes(candidate, page, keywords) };
   });
   const kept: GeminiCandidate[] = [];
   const drops: string[] = [];

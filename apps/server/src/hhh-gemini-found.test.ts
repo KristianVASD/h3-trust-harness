@@ -4,10 +4,15 @@ import {
   GeminiCheckSchema,
   acceptLandscape,
   annotateFoundReview,
+  applyReviewDecision,
   applyShortlistGates,
   attachVerifiedLocalHits,
   cardFromFound,
   cardFromStoredFound,
+  derivePublicCard,
+  dropWithoutProof,
+  foundFacts,
+  mergePlaceRoster,
   chooseSiteEmail,
   chooseListedPhone,
   citedLocalHits,
@@ -32,12 +37,15 @@ import {
   releaseHeldSearch,
   runGeminiFoundSlice,
 } from "./hhh-gemini-run.js";
-import { fillCandidateContacts } from "./site-contact.js";
+import { confirmPointers } from "./hhh-verify.js";
+import { fillCandidateContacts, screenCandidateSites } from "./site-contact.js";
+import { readPlaceRoster } from "./place-roster.js";
 import {
   filterCheckToCitations,
   filterEvidenceToCitations,
   filterLandscapeToCitations,
   proposedCandidates,
+  proposedOrganizations,
 } from "./hhh-gemini-search.js";
 
 const alkmaarCheck = GeminiCheckSchema.parse({
@@ -427,6 +435,7 @@ describe("first search firms", () => {
       tradeId: "hvac",
       observedAt: "2026-10-26T00:00:00.000Z",
     });
+    assert.ok(card);
     assert.equal(card.status, "lokaal_verbonden");
     assert.equal(card.phone, "072 - 511 42 30");
     assert.equal(card.email, "info@coppensalkmaar.nl");
@@ -822,8 +831,13 @@ describe("a phone book is not local presence", () => {
       tradeId: "paint",
       observedAt: "2026-10-27T07:29:23.815Z",
     });
+    assert.ok(card);
     assert.equal(card.status, "lokaal_verbonden");
-    assert.deepEqual(card.badges, ["gevonden", "lokaal_verbonden"]);
+    assert.deepEqual(card.badges, [
+      "website_bevestigd",
+      "adres_aanwezig",
+      "lokaal_verbonden",
+    ]);
     assert.equal(card.tradeLabel, "Schilders");
   });
 
@@ -1028,6 +1042,204 @@ describe("stored gevonden lookup", () => {
       ["https://fclisse.nl/sponsors"],
     );
   });
+
+  it("keeps a fresh website fact and drops an expired fact or a model claim", () => {
+    const websiteOnly = {
+      id: "66666666-6666-4666-8666-666666666666",
+      name: "Alleen Site",
+      website_url: "https://alleen.example",
+      partnerTrust: {
+        status: "gevonden" as const,
+        tradeId: "electro",
+        postcode4: "2161",
+        score: 1,
+        elementCodes: [],
+        facts: [
+          {
+            kind: "website" as const,
+            sourceUrl: "https://alleen.example",
+            observedAt: "2026-10-18T00:00:00.000Z",
+            expiresAt: fresh,
+            verification: "page_fetched" as const,
+          },
+        ],
+      },
+    };
+    const expired = {
+      ...websiteOnly,
+      id: "77777777-7777-4777-8777-777777777777",
+      name: "Verlopen",
+      partnerTrust: {
+        ...websiteOnly.partnerTrust,
+        facts: [
+          {
+            ...websiteOnly.partnerTrust.facts[0]!,
+            expiresAt: "2026-01-01T00:00:00.000Z",
+          },
+        ],
+      },
+    };
+    const claimed = {
+      ...websiteOnly,
+      id: "88888888-8888-4888-8888-888888888888",
+      name: "Alleen Bewering",
+      partnerTrust: {
+        ...websiteOnly.partnerTrust,
+        facts: [
+          {
+            ...websiteOnly.partnerTrust.facts[0]!,
+            verification: "model_claim" as const,
+          },
+        ],
+      },
+    };
+    const kept = selectFreshFound(
+      [websiteOnly, expired, claimed],
+      { tradeId: "electro", postcode4: "2161" },
+      now,
+    );
+    assert.deepEqual(
+      kept.map((company) => company.name),
+      ["Alleen Site"],
+    );
+    const card = cardFromStoredFound(websiteOnly, "Lisse", now);
+    assert.equal(card?.status, "gevonden");
+    assert.ok(card?.badges.includes("website_bevestigd"));
+    assert.ok(card?.badges.includes("beperkt_bewijs"));
+    assert.equal(card?.badges.includes("lokaal_verbonden"), false);
+    assert.equal(card?.badges.includes("domein_geverifieerd"), false);
+  });
+});
+
+describe("public card from facts", () => {
+  const observedAt = "2026-11-14T00:00:00.000Z";
+  const now = Date.parse(observedAt);
+  const row = {
+    name: "Van der Meer Elektro",
+    website: "https://vandermeerelektro.nl",
+    address: "Heereweg 12, Lisse",
+    phone: "0252123456",
+    email: "info@vandermeerelektro.nl",
+    sourceCount: 1,
+    matchNote: "Sponsor van FC Lisse",
+    domainAgeYears: 10,
+    riskFlags: [] as string[],
+    hits: [
+      {
+        kind: "sport" as const,
+        sourceName: "FC Lisse",
+        url: "https://fclisse.nl/sponsors",
+        relation: "sponsor",
+        host: "fclisse.nl",
+      },
+    ],
+  };
+
+  it("gives a cache hit the same labels as the fresh card", () => {
+    const fresh = cardFromFound({
+      id: "11111111-1111-4111-8111-111111111111",
+      row,
+      place: "Lisse",
+      tradeId: "electro",
+      observedAt,
+    });
+    const stored = cardFromStoredFound(
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        name: row.name,
+        website_url: "https://vandermeerelektro.nl",
+        address: row.address,
+        phone: row.phone,
+        email: row.email,
+        partnerTrust: {
+          status: "gevonden",
+          tradeId: "electro",
+          postcode4: "2161",
+          score: 1,
+          elementCodes: [],
+          matchNote: row.matchNote,
+          facts: foundFacts(row, observedAt),
+        },
+      },
+      "Lisse",
+      now,
+    );
+    assert.ok(fresh);
+    assert.equal(fresh.status, stored?.status);
+    assert.deepEqual(fresh.badges, stored?.badges);
+    assert.equal(fresh.score, stored?.score);
+    assert.deepEqual(fresh.evidence, stored?.evidence);
+    assert.equal(fresh.status, "lokaal_verbonden");
+    assert.ok(fresh.badges.includes("domein_geverifieerd"));
+    assert.equal(fresh.score, 2);
+  });
+
+  it("ties each badge to the fact that earned it", () => {
+    const local = derivePublicCard({
+      facts: [
+        {
+          kind: "local_org",
+          sourceUrl: "https://fclisse.nl/sponsors",
+          sourceName: "FC Lisse",
+          observedAt,
+          expiresAt: "2027-02-14T00:00:00.000Z",
+          verification: "page_fetched",
+        },
+      ],
+      now,
+    });
+    const branche = derivePublicCard({
+      facts: [
+        {
+          kind: "branche",
+          sourceUrl: "https://technieknederland.nl/leden",
+          sourceName: "Techniek Nederland",
+          observedAt,
+          expiresAt: "2027-02-14T00:00:00.000Z",
+          verification: "page_fetched",
+        },
+      ],
+      now,
+    });
+    const rdap = derivePublicCard({
+      facts: [
+        {
+          kind: "rdap",
+          sourceUrl: "https://rdap.org/domain/example.nl",
+          sourceName: "rdap.org",
+          observedAt,
+          expiresAt: "2027-02-14T00:00:00.000Z",
+          verification: "rdap_confirmed",
+          extra: { domainAgeYears: 5 },
+        },
+      ],
+      now,
+    });
+    const matched = derivePublicCard({
+      facts: [
+        {
+          kind: "website",
+          sourceUrl: "https://example.nl",
+          observedAt,
+          expiresAt: "2027-02-14T00:00:00.000Z",
+          verification: "page_fetched",
+        },
+      ],
+      serviceMatched: true,
+      now,
+    });
+    assert.equal(local?.status, "lokaal_verbonden");
+    assert.ok(local?.badges.includes("lokaal_verbonden"));
+    assert.equal(local?.badges.includes("branche_lid"), false);
+    assert.equal(branche?.status, "lokaal_verbonden");
+    assert.ok(branche?.badges.includes("branche_lid"));
+    assert.equal(branche?.badges.includes("lokaal_verbonden"), false);
+    assert.equal(rdap?.status, "geverifieerd");
+    assert.ok(rdap?.badges.includes("domein_geverifieerd"));
+    assert.equal(rdap?.badges.includes("lokaal_verbonden"), false);
+    assert.ok(matched?.badges.includes("klus_match"));
+    assert.equal(derivePublicCard({ facts: [], now }), null);
+  });
 });
 
 describe("four-step Gemini review", () => {
@@ -1230,6 +1442,7 @@ describe("four-step Gemini review", () => {
       tradeId: "bath",
       observedAt: "2026-10-28T00:00:00.000Z",
     });
+    assert.ok(card);
     assert.equal(card.status, "gevonden");
     assert.equal(card.evidence.length, 0);
     assert.equal(card.badges.includes("lokaal_verbonden"), false);
@@ -1507,10 +1720,12 @@ describe("watertight shortlist", () => {
         ],
       },
     });
-    assert.equal(card.score, 1);
-    assert.equal(card.status, "geverifieerd");
+    assert.ok(card);
+    assert.equal(card.score, 0.9);
+    assert.equal(card.status, "gevonden");
     assert.equal(card.evidence.length, 0);
     assert.equal(card.badges.includes("lokaal_verbonden"), false);
+    assert.equal(card.badges.includes("domein_geverifieerd"), false);
   });
 
   it("badges a fetched club page and keeps a firm when that page is missing", () => {
@@ -1543,12 +1758,13 @@ describe("watertight shortlist", () => {
       tradeId: "hvac",
       observedAt: "2026-11-01T13:42:24.719Z",
     });
+    assert.ok(card);
     assert.equal(card.status, "lokaal_verbonden");
     assert.deepEqual(
       card.evidence.map((item) => item.url),
       ["https://fczundert.nl/sponsors"],
     );
-    assert.equal(card.score, 1);
+    assert.equal(card.score, 1.6);
     assert.equal(citedLocalHits(snepvangers, { sources: [], companies: [] }).length, 0);
   });
 
@@ -1630,13 +1846,20 @@ describe("one search phase per invocation", () => {
     { get: () => () => Promise.reject(new Error("no stored firms")) },
   );
 
-  it("stops after find with the companies saved, an empty public list, and no lock", async () => {
+  it("finds and verifies in one slice, then waits for review when the evidence is thin", async () => {
     const memory = memoryAdmin(geminiJob("find"));
     const result = await runGeminiFoundSlice({
       admin: memory.admin,
       store: store as never,
       cells: {} as never,
       jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: async (candidates) => ({
+        candidates: [...candidates],
+        drops: [],
+        filled: 0,
+        contactOnly: 0,
+      }),
+      readDomainAge: async () => null,
       findCompanies: async () => ({
         companies: [
           {
@@ -1659,16 +1882,19 @@ describe("one search phase per invocation", () => {
         parsed: true,
         usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
         cutOff: false,
+        citations: ["https://jez-electro.nl/"],
       }),
     });
     const saved = memory.read();
+    const published = saved.public_result as { companies?: { name?: string }[] };
     assert.equal(result.continue, true);
     assert.equal(result.lock, undefined);
     assert.equal(saved.status, "running");
-    assert.equal(saved.public_result, null);
-    assert.equal(saved.payload.stage, "check");
+    assert.equal(saved.payload.stage, "review");
     assert.equal(saved.payload.lock, undefined);
     assert.equal((saved.payload.candidates as unknown[]).length, 2);
+    assert.equal(published.companies?.length, 2);
+    assert.deepEqual(saved.payload.findCitations, ["https://jez-electro.nl/"]);
   });
 
   it("runs the site check on the next invocation and publishes a stored review", async () => {
@@ -1793,6 +2019,56 @@ describe("one search phase per invocation", () => {
     assert.equal(published.companies?.length, 1);
     assert.equal(published.companies?.[0]?.name, "Snepvangers Installatiewerken");
     assert.equal(published.companies?.[0]?.status, "gevonden");
+  });
+
+  it("skips a stored company that misses a strict service match and keeps searching", async () => {
+    const expires = new Date(Date.now() + 86_400_000).toISOString();
+    const store = {
+      listMissions: async () => [{ id: "m1", subsector: "local-network", notes: "" }],
+      listByMission: async () => [
+        {
+          id: "12121212-1212-4212-8212-121212121212",
+          name: "Snepvangers Installatiewerken",
+          website_url: "https://snepvangers-installatiewerken.nl",
+          email: "info@snepvangers-installatiewerken.nl",
+          partnerTrust: {
+            status: "gevonden",
+            tradeId: "hvac",
+            postcode4: "4881",
+            score: 1,
+            elementCodes: [],
+            serviceMatch: { matched: false, keywordsChecked: ["warmtepomp"] },
+            facts: [
+              {
+                kind: "website",
+                sourceUrl: "https://snepvangers-installatiewerken.nl/",
+                observedAt: new Date().toISOString(),
+                expiresAt: expires,
+                verification: "page_fetched",
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const memory = memoryAdmin(
+      geminiJob("lookup", {
+        tradeId: "hvac",
+        placeLabel: "Zundert",
+        postcode4: "4881",
+        strictServiceMatch: true,
+      }),
+    );
+    const result = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: store as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+    });
+    const saved = memory.read();
+    assert.equal(result.continue, true);
+    assert.equal(saved.payload.stage, "find");
+    assert.equal(saved.public_result, null);
   });
 
   it("returns stored firms when the live search keeps nobody, and no_results when nothing is stored", async () => {
@@ -1997,6 +2273,7 @@ describe("site contact", () => {
       tradeId: "solar",
       observedAt: "2026-10-31T00:00:00.000Z",
     });
+    assert.ok(card);
     assert.equal(card.email, undefined);
     assert.equal(card.contactUrl, "https://kroonenergie.nl/contact-kroon-energie-lisse/");
     const withEmail = cardFromFound({
@@ -2006,7 +2283,447 @@ describe("site contact", () => {
       tradeId: "solar",
       observedAt: "2026-10-31T00:00:00.000Z",
     });
+    assert.ok(withEmail);
     assert.equal(withEmail.email, "info@kroonenergie.nl");
     assert.equal(withEmail.contactUrl, undefined);
+  });
+});
+
+describe("place roster read", () => {
+  function rosterAdmin(payload: unknown, error: { message: string } | null = null) {
+    return {
+      from() {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  maybeSingle: async () => ({
+                    data: error ? null : { payload },
+                    error,
+                  }),
+                };
+              },
+            };
+          },
+        };
+      },
+    } as never;
+  }
+
+  it("counts organisations only while the roster is still fresh", async () => {
+    const fresh = await readPlaceRoster(
+      rosterAdmin({
+        postcode4: "2161",
+        placeLabel: "Lisse",
+        builtAt: "2026-11-01T00:00:00.000Z",
+        expiresAt: "2999-01-01T00:00:00.000Z",
+        organizations: [
+          { id: "fc", name: "FC Lisse", url: "https://fclisse.nl", kind: "sport" },
+        ],
+      }),
+      "2161",
+    );
+    assert.deepEqual(fresh, { fresh: true, organizations: 1 });
+    const expired = await readPlaceRoster(
+      rosterAdmin({
+        postcode4: "2161",
+        builtAt: "2020-01-01T00:00:00.000Z",
+        expiresAt: "2020-04-01T00:00:00.000Z",
+        organizations: [
+          { id: "fc", name: "FC Lisse", url: "https://fclisse.nl", kind: "sport" },
+        ],
+      }),
+      "2161",
+    );
+    assert.deepEqual(expired, { fresh: false, organizations: 0 });
+    const missing = await readPlaceRoster(rosterAdmin(null, { message: "relation does not exist" }), "2161");
+    assert.deepEqual(missing, { fresh: false, organizations: 0 });
+  });
+});
+
+describe("find, verify and store", () => {
+  const observedAt = "2026-11-14T12:00:00.000Z";
+  const phoneOnly = {
+    name: "Jansen Loodgieters",
+    website: "",
+    address: "Heereweg 4, Lisse",
+    phone: "0252411111",
+    email: "",
+    localMention: {
+      organization: "FC Lisse",
+      kind: "sport" as const,
+      role: "sponsor",
+      sourceUrl: "https://fclisse.nl/sponsors",
+    },
+  };
+
+  it("keeps pointers on a firm and drops a lead site, apart from the citation list", () => {
+    const body = {
+      companies: [
+        {
+          naam: "Jansen Loodgieters",
+          website: "https://jansenloodgieters.nl",
+          adres: "Heereweg 4, Lisse",
+          telefoon: "0252411111",
+          local_mention: {
+            organisatie: "FC Lisse",
+            kind: "sport",
+            rol: "sponsor",
+            source_url: "https://fclisse.nl/sponsors",
+          },
+          branche_membership: {
+            organization: "Techniek Nederland",
+            source_url: "https://technieknederland.nl/leden",
+          },
+        },
+        {
+          name: "Werkspot",
+          website: "https://www.werkspot.nl/loodgieter",
+          phone: "0612345678",
+        },
+      ],
+      local_organizations: [
+        {
+          name: "FC Lisse",
+          url: "https://fclisse.nl",
+          kind: "sport",
+          public_page: "https://fclisse.nl/sponsors",
+        },
+      ],
+    };
+    const reviewed = reviewFoundFirms(proposedCandidates(body));
+    assert.equal(reviewed.kept.length, 1);
+    assert.equal(reviewed.kept[0]?.localMention?.organization, "FC Lisse");
+    assert.equal(reviewed.kept[0]?.localMention?.role, "sponsor");
+    assert.equal(reviewed.kept[0]?.brancheMembership?.organization, "Techniek Nederland");
+    assert.ok(reviewed.skipped.some((line) => line.includes("lead site")));
+    assert.equal(proposedOrganizations(body)[0]?.publicPage, "https://fclisse.nl/sponsors");
+  });
+
+  it("keeps a firm without a site when the club page names it, and drops it when nothing checks out", async () => {
+    const [named] = await confirmPointers([phoneOnly], new Set(), async () => ({
+      url: "https://fclisse.nl/sponsors",
+      ok: true,
+      status: 200,
+      html: "<p>Sponsor: Jansen Loodgieters</p>",
+      text: "Sponsor: Jansen Loodgieters",
+    }));
+    assert.equal(named?.pointerVerified, true);
+    const proved = dropWithoutProof(
+      applyShortlistGates({ place: "Lisse", domainAgeByHost: {}, candidates: [named!] }).kept,
+    );
+    assert.equal(proved.kept.length, 1);
+    const card = cardFromFound({
+      id: "33333333-3333-4333-8333-333333333333",
+      row: proved.kept[0]!,
+      place: "Lisse",
+      tradeId: "bath",
+      observedAt,
+    });
+    assert.equal(card?.status, "lokaal_verbonden");
+    assert.ok(card?.evidence.some((item) => item.kind === "local_org"));
+
+    const [missed] = await confirmPointers([phoneOnly], new Set(), async () => ({
+      url: "https://fclisse.nl/sponsors",
+      ok: true,
+      status: 200,
+      html: "<p>Welkom bij de club</p>",
+      text: "Welkom bij de club",
+    }));
+    const empty = dropWithoutProof(
+      applyShortlistGates({ place: "Lisse", domainAgeByHost: {}, candidates: [missed!] }).kept,
+    );
+    assert.equal(empty.kept.length, 0);
+    assert.ok(empty.dropped[0]?.includes("insufficient_evidence"));
+  });
+
+  it("sets klus_match from a homepage keyword and leaves the badge off without a hit", async () => {
+    const page = async (text: string) => ({
+      url: "https://jansenloodgieters.nl/",
+      ok: true,
+      status: 200,
+      html: `<script type="application/ld+json">{"@type":"LocalBusiness","telephone":"0252411111","address":{"streetAddress":"Heereweg 4","postalCode":"2161 AB","addressLocality":"Lisse"}}</script>`,
+      text,
+    });
+    const hit = await screenCandidateSites(
+      [
+        {
+          name: "Jansen Loodgieters",
+          website: "https://jansenloodgieters.nl",
+          address: "",
+          phone: "",
+          email: "",
+        },
+      ],
+      { companies: [] },
+      async () => page("Jansen Loodgieters vervangt de groepenkast. KvK 12345678"),
+      { keywords: ["groepenkast"] },
+    );
+    assert.equal(hit.candidates[0]?.serviceMatch?.matched, true);
+    assert.ok(hit.candidates[0]?.serviceMatch?.snippet?.includes("groepenkast"));
+    assert.equal(hit.candidates[0]?.kvkNumber, "12345678");
+    assert.ok(hit.candidates[0]?.address.includes("Heereweg 4"));
+    const matched = cardFromFound({
+      id: "33333333-3333-4333-8333-333333333334",
+      row: applyShortlistGates({
+        place: "Lisse",
+        domainAgeByHost: {},
+        candidates: hit.candidates,
+      }).kept[0]!,
+      place: "Lisse",
+      tradeId: "electro",
+      observedAt,
+    });
+    assert.ok(matched?.badges.includes("klus_match"));
+
+    const miss = await screenCandidateSites(
+      [
+        {
+          name: "Jansen Loodgieters",
+          website: "https://jansenloodgieters.nl",
+          address: "Heereweg 4, Lisse",
+          phone: "0252411111",
+          email: "",
+        },
+      ],
+      { companies: [] },
+      async () => page("Jansen Loodgieters in Lisse"),
+      { keywords: ["groepenkast"] },
+    );
+    assert.equal(miss.candidates[0]?.serviceMatch?.matched, false);
+    const plain = cardFromFound({
+      id: "33333333-3333-4333-8333-333333333335",
+      row: applyShortlistGates({
+        place: "Lisse",
+        domainAgeByHost: {},
+        candidates: miss.candidates,
+      }).kept[0]!,
+      place: "Lisse",
+      tradeId: "electro",
+      observedAt,
+    });
+    assert.equal(plain?.badges.includes("klus_match"), false);
+  });
+
+  it("does not fetch an opted-out page and does not turn it into a fact", async () => {
+    let fetched = 0;
+    const [row] = await confirmPointers(
+      [phoneOnly],
+      new Set(["fclisse.nl/sponsors"]),
+      async () => {
+        fetched += 1;
+        throw new Error("opt-out page was fetched");
+      },
+    );
+    assert.equal(fetched, 0);
+    assert.equal(row?.pointerVerified, undefined);
+    const proved = dropWithoutProof(
+      applyShortlistGates({ place: "Lisse", domainAgeByHost: {}, candidates: [row!] }).kept,
+    );
+    assert.equal(proved.kept.length, 0);
+  });
+
+  it("removes a clear trade mismatch and keeps a review that gives no such reason", () => {
+    const firm = {
+      name: "Jansen Loodgieters",
+      website: "https://jansenloodgieters.nl",
+      address: "Heereweg 4, Lisse",
+      phone: "0252411111",
+      email: "",
+      sourceCount: 1,
+      matchNote: "Loodgieter in Lisse.",
+      hits: [],
+      domainAgeYears: null,
+    };
+    const verdict = {
+      name: firm.name,
+      job_fit: false,
+      location_checked: true,
+      serves_private: true,
+      keep: false,
+      evidence_level: "limited" as const,
+      risk_flags: [] as string[],
+      summary: "Past niet bij de klus.",
+      source_urls: ["https://jansenloodgieters.nl/"],
+    };
+    const dropped = applyReviewDecision([firm], {
+      companies: [{ ...verdict, hard_reject_reason: "clear_trade_mismatch" }],
+    });
+    assert.equal(dropped.kept.length, 0);
+    assert.ok(dropped.dropped[0]?.includes("clear_trade_mismatch"));
+    const held = applyReviewDecision([firm], {
+      companies: [{ ...verdict, hard_reject_reason: null }],
+    });
+    assert.equal(held.kept.length, 1);
+    assert.ok(held.kept[0]?.riskFlags?.includes("review_hold"));
+    const card = cardFromFound({
+      id: "33333333-3333-4333-8333-333333333336",
+      row: held.kept[0]!,
+      place: "Lisse",
+      tradeId: "bath",
+      observedAt,
+    });
+    assert.ok(card?.badges.includes("risicosignaal"));
+  });
+
+  it("adds only new organisations on a second find and keeps an opt-out", () => {
+    const now = Date.parse("2026-11-14T00:00:00.000Z");
+    const first = mergePlaceRoster({
+      existing: null,
+      postcode4: "2161",
+      placeLabel: "Lisse",
+      seeds: [
+        {
+          name: "FC Lisse",
+          url: "https://fclisse.nl/sponsors",
+          kind: "sport",
+          publicPage: "https://fclisse.nl/sponsors",
+        },
+      ],
+      memberships: [],
+      now,
+    });
+    const opted = {
+      ...first,
+      organizations: first.organizations.map((org) => ({ ...org, optOut: true })),
+    };
+    const second = mergePlaceRoster({
+      existing: opted,
+      postcode4: "2161",
+      seeds: [
+        {
+          name: "FC Lisse",
+          url: "https://www.fclisse.nl/sponsors/",
+          kind: "sport",
+        },
+        { name: "OV Lisse", url: "https://ovlisse.nl/", kind: "ov" },
+      ],
+      memberships: [
+        {
+          orgUrl: "https://fclisse.nl/sponsors",
+          companyName: "Jansen Loodgieters",
+          role: "sponsor",
+        },
+      ],
+      now: now + 1000,
+    });
+    assert.equal(second.organizations.length, 2);
+    const club = second.organizations.find((org) => org.name === "FC Lisse");
+    assert.equal(club?.optOut, true);
+    assert.equal(club?.sponsors.length, 1);
+    assert.equal(second.organizations.find((org) => org.name === "OV Lisse")?.optOut, false);
+    assert.equal(Date.parse(second.expiresAt) - (now + 1000), 90 * 24 * 60 * 60 * 1000);
+  });
+
+  it("lets a verified club page keep a young domain", () => {
+    const young = applyShortlistGates({
+      place: "Lisse",
+      domainAgeByHost: { "nieuw.example": 1 },
+      candidates: [
+        {
+          name: "Nieuw Met Club",
+          website: "https://nieuw.example",
+          address: "Lisse",
+          phone: "",
+          email: "",
+          pointerVerified: true,
+          verifiedHits: [
+            {
+              kind: "local_org",
+              sourceName: "FC Lisse",
+              url: "https://fclisse.nl/sponsors",
+              relation: "sponsor",
+              host: "fclisse.nl",
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(young.kept.length, 1);
+    assert.equal(young.kept[0]?.hits[0]?.kind, "local_org");
+  });
+
+  it("retries a find once, more broadly, and keeps the second citation list", async () => {
+    let calls = 0;
+    const memory = memoryAdmin(
+      geminiJob("find", {
+        tradeId: "electro",
+        placeLabel: "Lisse",
+        postcode4: "2161",
+        context: {
+          placeLabel: "Lisse",
+          postcode4: "2161",
+          lat: 52.25,
+          lon: 4.55,
+          tradeId: "electro",
+          tradeLabel: "Elektriciens",
+          elementCodes: [],
+          jobText: "Groepenkast vervangen",
+          serviceKeywords: ["groepenkast"],
+        },
+      }),
+    );
+    const result = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: async (candidates) => ({
+        candidates: [...candidates],
+        drops: [],
+        filled: 0,
+        contactOnly: 0,
+      }),
+      readDomainAge: async () => 12,
+      findCompanies: async (args) => {
+        calls += 1;
+        if (calls === 1) {
+          assert.deepEqual(args.serviceKeywords ?? [], ["groepenkast"]);
+          assert.equal(args.broaden, false);
+          return {
+            companies: [],
+            skipped: [],
+            raw: "",
+            parsed: true,
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+            cutOff: false,
+            citations: ["https://oude.example/"],
+          };
+        }
+        assert.equal(args.broaden, true);
+        return {
+          companies: [
+            {
+              name: "Jansen Loodgieters",
+              website: "https://jansenloodgieters.nl",
+              address: "Heereweg 4, Lisse",
+              phone: "0252411111",
+              email: "",
+            },
+          ],
+          skipped: [],
+          raw: "",
+          parsed: true,
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          cutOff: false,
+          citations: ["https://jansenloodgieters.nl/"],
+          organizations: [
+            {
+              name: "FC Lisse",
+              url: "https://fclisse.nl",
+              kind: "sport" as const,
+              publicPage: "https://fclisse.nl/sponsors",
+            },
+          ],
+        };
+      },
+    });
+    const saved = memory.read();
+    assert.equal(calls, 2);
+    assert.equal(result.continue, true);
+    assert.equal(saved.payload.stage, "store");
+    assert.deepEqual(saved.payload.findCitations, ["https://jansenloodgieters.nl/"]);
+    assert.equal((saved.payload.localOrganizations as unknown[]).length, 1);
   });
 });

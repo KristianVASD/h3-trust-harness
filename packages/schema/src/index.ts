@@ -335,7 +335,7 @@ export const MissionSourceSchema = z.object({
 });
 export type MissionSource = z.infer<typeof MissionSourceSchema>;
 
-export const KvkGateSchema = z.enum(["pass", "fail", "unchecked"]);
+export const KvkGateSchema = z.enum(["pass", "fail", "unchecked", "checked"]);
 export type KvkGate = z.infer<typeof KvkGateSchema>;
 
 export const CompanyStatusSchema = z.enum([
@@ -654,5 +654,6 @@ export * from "./contact-minimize";
 export * from "./address-search";
 export * from "./hhh-shortlist";
 export * from "./hhh-gemini-found";
+export * from "./place-roster";
 export * from "./hhh-recommendation";
 export * from "./site-email";

@@ -381,10 +381,24 @@ export async function storeFoundCompanies(args: {
       matchNote: row.matchNote,
       elementCodes: prev?.partnerTrust?.elementCodes ?? [],
       categorySignal: row.hits.some(
-        (hit) => hit.kind === "ov" || hit.kind === "sport" || hit.kind === "festivity",
+        (hit) =>
+          hit.kind === "ov" ||
+          hit.kind === "sport" ||
+          hit.kind === "festivity" ||
+          hit.kind === "local_org" ||
+          hit.kind === "branche",
       )
         ? "in_category"
         : "not_listed",
+      ...(row.serviceMatch
+        ? {
+            serviceMatch: {
+              matched: row.serviceMatch.matched,
+              snippet: row.serviceMatch.snippet,
+              keywordsChecked: row.serviceMatch.keywordsChecked,
+            },
+          }
+        : {}),
       facts: foundFacts(row, args.observedAt),
     });
     const membership = [
@@ -395,7 +409,9 @@ export async function storeFoundCompanies(args: {
               hit.kind === "ov" ||
               hit.kind === "sport" ||
               hit.kind === "festivity" ||
-              hit.kind === "professional",
+              hit.kind === "professional" ||
+              hit.kind === "local_org" ||
+              hit.kind === "branche",
           )
           .map((hit) => hit.sourceName)
           .filter(Boolean),
@@ -411,6 +427,8 @@ export async function storeFoundCompanies(args: {
         phone: row.phone || prev.phone,
         email: row.email || prev.email,
         list_membership: [...new Set([...(prev.list_membership ?? []), ...membership])],
+        kvk_number: row.kvkNumber || prev.kvk_number,
+        kvk_gate: row.kvkNumber ? "checked" : prev.kvk_gate,
         partnerTrust: trust,
         placeCellId: cell.id,
         updatedAt: args.observedAt,
@@ -436,7 +454,8 @@ export async function storeFoundCompanies(args: {
       email: row.email || undefined,
       list_membership: membership,
       status: "candidate",
-      kvk_gate: "unchecked",
+      kvk_number: row.kvkNumber || undefined,
+      kvk_gate: row.kvkNumber ? "checked" : "unchecked",
       partnerTrust: trust,
       placeCellId: cell.id,
     });

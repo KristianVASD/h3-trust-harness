@@ -133,7 +133,7 @@ export function toPublicCompanyCard(
     neighborhood: place.neighborhood,
     foundedYear: 0,
     kvkNumber: kvk,
-    kvk_gate: company.kvk_gate === "pass" ? "pass" : "fail",
+    kvk_gate: company.kvk_gate === "pass" || company.kvk_gate === "checked" ? "pass" : "fail",
     sourceCount: company.source_ids.length,
     status:
       company.status === "target" || company.status === "staged"

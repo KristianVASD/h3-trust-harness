@@ -236,7 +236,8 @@ describe("recommendation card and letter", () => {
     );
     assert.equal(card?.status, "lokaal_verbonden");
     assert.ok(card?.badges.includes("aanbevolen"));
-    assert.ok(card?.badges.includes("gevonden"));
+    assert.ok(card?.badges.includes("lokaal_verbonden"));
+    assert.equal(card?.badges.includes("gevonden"), false);
   });
 
   it("writes the invitation only to an address on the company domain", () => {
