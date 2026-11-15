@@ -43,7 +43,8 @@
       "packAliases": ["Installers", "Plumbers", "hvac"],
       "specialisations": [
         { "id": "heat pump", "aliases": ["warmtepomp", "heat pump"] },
-        { "id": "boiler", "aliases": ["cv-ketel", "ketel", "combi"] },
+        { "id": "boiler", "aliases": ["cv-ketel", "ketel", "combi", "heating", "verwarming"] },
+        { "id": "airco", "aliases": ["airco", "airconditioning", "koelunit"] },
         { "id": "ventilation", "aliases": ["wtw", "ventilatie", "mv"] }
       ]
     },

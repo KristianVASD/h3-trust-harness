@@ -22,6 +22,8 @@ import {
   registrationMillis,
   rosterOptOutKeys,
   selectFreshFound,
+  storedServiceCoversJob,
+  jobSpecialisationIds,
   tradeById,
   tradeLabel,
   websiteHost,
@@ -330,12 +332,43 @@ async function fillStoredContacts(
   return count;
 }
 
+function jobQuery(payload: GeminiPayload): {
+  tradeId: TradeId;
+  jobText: string;
+  elementCodes: string[];
+} {
+  return {
+    tradeId: payload.tradeId,
+    jobText: payload.context?.jobText || payload.jobText,
+    elementCodes:
+      payload.context?.elementCodes && payload.context.elementCodes.length > 0
+        ? payload.context.elementCodes
+        : payload.elementCodes,
+  };
+}
+
+function firmCoversJob(
+  payload: GeminiPayload,
+  company: { partnerTrust?: { elementCodes?: string[]; serviceMatch?: { matched: boolean; keywordsChecked?: string[] } } },
+): boolean {
+  const job = jobQuery(payload);
+  return storedServiceCoversJob({
+    tradeId: job.tradeId,
+    jobText: job.jobText,
+    elementCodes: job.elementCodes,
+    storedElementCodes: company.partnerTrust?.elementCodes,
+    serviceMatch: company.partnerTrust?.serviceMatch,
+  });
+}
+
 async function storedCards(
   store: Store,
   payload: GeminiPayload,
 ): Promise<HhhPublicShortlist["companies"]> {
   const companies = await loadFoundCompaniesForPlace(store, placeQuery(payload));
-  const fresh = selectFreshFound(companies, placeQuery(payload));
+  const fresh = selectFreshFound(companies, placeQuery(payload)).filter((company) =>
+    firmCoversJob(payload, company),
+  );
   return fresh.flatMap((company) => {
     const card = cardFromStoredFound(company, payload.placeLabel);
     return card ? [card] : [];
@@ -365,10 +398,21 @@ async function lookup(
   let cards: HhhPublicShortlist["companies"] = [];
   try {
     const companies = await loadFoundCompaniesForPlace(store, placeQuery(payload));
-    const fresh = selectFreshFound(companies, placeQuery(payload)).filter(
+    const stored = selectFreshFound(companies, placeQuery(payload));
+    const fresh = stored.filter(
       (company) =>
-        !payload.strictServiceMatch || company.partnerTrust?.serviceMatch?.matched === true,
+        firmCoversJob(payload, company) &&
+        (!payload.strictServiceMatch || company.partnerTrust?.serviceMatch?.matched === true),
     );
+    const skipped = stored.length - fresh.length;
+    if (skipped > 0) {
+      note(
+        payload,
+        skipped === 1
+          ? "Left 1 stored company out. It does not match this job."
+          : `Left ${skipped} stored companies out. They do not match this job.`,
+      );
+    }
     const filledEmails = await fillStoredContacts(store, fresh);
     if (filledEmails > 0) {
       note(payload, `Site contact filled ${filledEmails} stored public email${filledEmails === 1 ? "" : "s"}.`);
@@ -890,6 +934,7 @@ async function storeFound(
       lon: payload.lon,
       tradeId: payload.tradeId,
     },
+    serviceElementCodes: jobSpecialisationIds(jobQuery(payload)),
     rows: payload.found,
     observedAt,
   });

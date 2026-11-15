@@ -327,6 +327,22 @@ export async function storeShortlistCompanies(args: {
   return ids;
 }
 
+/** Keep earlier specialisations. A page that missed this job does not gain its codes. */
+function stampedElementCodes(
+  previous: readonly string[] | undefined,
+  jobCodes: readonly string[] | undefined,
+  matched: boolean | undefined,
+): string[] {
+  const next = new Set(previous ?? []);
+  if (matched !== false) {
+    for (const code of jobCodes ?? []) {
+      const trimmed = code.trim();
+      if (trimmed) next.add(trimmed);
+    }
+  }
+  return [...next];
+}
+
 export async function storeFoundCompanies(args: {
   store: Store;
   cells: PlaceCellStore;
@@ -339,6 +355,8 @@ export async function storeFoundCompanies(args: {
     lon: number;
     tradeId: string;
   };
+  /** Specialisation ids for this job, kept on a firm the page did not reject. */
+  serviceElementCodes?: readonly string[];
   rows: GeminiFoundCompany[];
   observedAt: string;
 }): Promise<{ ids: Map<string, string>; withheld: string[] }> {
@@ -379,7 +397,11 @@ export async function storeFoundCompanies(args: {
       woonplaats: args.place.woonplaats,
       score: Math.max(1, row.sourceCount),
       matchNote: row.matchNote,
-      elementCodes: prev?.partnerTrust?.elementCodes ?? [],
+      elementCodes: stampedElementCodes(
+        prev?.partnerTrust?.elementCodes,
+        args.serviceElementCodes,
+        row.serviceMatch?.matched,
+      ),
       categorySignal: row.hits.some(
         (hit) =>
           hit.kind === "ov" ||

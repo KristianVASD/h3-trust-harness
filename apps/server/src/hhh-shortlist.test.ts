@@ -5,6 +5,7 @@ import {
   buildShortlistContext,
   buildVisitList,
   serviceKeywords,
+  storedServiceCoversJob,
   decideAssessment,
   filterHitsToSearch,
   lookupOutcome,
@@ -247,6 +248,55 @@ describe("job context", () => {
         elementCodes: ["meterkast"],
       }),
       ["groepenkast", "vervangen", "meterkast", "groepen", "aardlek"],
+    );
+  });
+
+  it("turns a cv-ketel job into boiler words and ignores the yearly routine", () => {
+    assert.deepEqual(
+      serviceKeywords({
+        tradeId: "hvac",
+        jobText: "Heating CV ketel, yearly routine",
+        elementCodes: [],
+      }),
+      ["heating", "ketel", "cv ketel", "combi", "verwarming"],
+    );
+  });
+
+  it("does not let an airco firm cover a cv-ketel job", () => {
+    const job = {
+      tradeId: "hvac",
+      jobText: "Heating CV ketel, yearly routine",
+      elementCodes: [] as string[],
+    };
+    assert.equal(
+      storedServiceCoversJob({
+        ...job,
+        serviceMatch: { matched: true, keywordsChecked: ["airco", "filters", "reinigen"] },
+      }),
+      false,
+    );
+    assert.equal(
+      storedServiceCoversJob({
+        ...job,
+        serviceMatch: { matched: true, keywordsChecked: ["ketel", "cv ketel"] },
+      }),
+      true,
+    );
+    assert.equal(
+      storedServiceCoversJob({
+        ...job,
+        storedElementCodes: ["boiler"],
+      }),
+      true,
+    );
+    assert.equal(
+      storedServiceCoversJob({
+        tradeId: "hvac",
+        jobText: "Installateur",
+        elementCodes: [],
+        serviceMatch: { matched: true, keywordsChecked: ["airco"] },
+      }),
+      true,
     );
   });
 

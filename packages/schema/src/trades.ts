@@ -119,6 +119,12 @@ const JOB_STOPWORDS = new Set([
   "veel",
   "wordt",
   "hebben",
+  "yearly",
+  "annual",
+  "routine",
+  "jaarlijks",
+  "jaarlijkse",
+  "onderhoud",
 ]);
 
 function pushKeyword(out: string[], seen: Set<string>, value: string, minLength: number): void {
@@ -135,9 +141,34 @@ function pushKeyword(out: string[], seen: Set<string>, value: string, minLength:
   out.push(folded);
 }
 
+/** Specialisations named by the job sentence or its element codes. */
+export function jobSpecialisations(args: {
+  tradeId: string;
+  jobText: string;
+  elementCodes: readonly string[];
+}): TradeSpecialisation[] {
+  const trade = tradeById(args.tradeId);
+  const hay = foldTradeLabel([args.jobText, ...args.elementCodes].join(" "));
+  if (!trade || !hay) return [];
+  return trade.specialisations.filter((spec) =>
+    [spec.id, ...spec.aliases].some((name) => {
+      const folded = foldTradeLabel(name);
+      return folded.length >= 4 && aliasHitsHay(hay, name);
+    }),
+  );
+}
+
+export function jobSpecialisationIds(args: {
+  tradeId: string;
+  jobText: string;
+  elementCodes: readonly string[];
+}): string[] {
+  return jobSpecialisations(args).map((spec) => spec.id);
+}
+
 /**
  * Words from the job, the element codes, and the aliases of the specialisation
- * those codes name. The find step can read the same list later.
+ * those words name. The find step can read the same list later.
  */
 export function serviceKeywords(args: {
   tradeId: string;
@@ -159,7 +190,41 @@ export function serviceKeywords(args: {
     if (!spec) continue;
     for (const alias of spec.aliases) pushKeyword(out, seen, alias, 1);
   }
+  for (const spec of jobSpecialisations(args)) {
+    for (const alias of spec.aliases) pushKeyword(out, seen, alias, 1);
+  }
   return out;
+}
+
+function termsOverlap(left: readonly string[], right: readonly string[]): boolean {
+  const needles = right.map(foldTradeLabel).filter((value) => value.length >= 4);
+  for (const raw of left) {
+    const folded = foldTradeLabel(raw);
+    if (folded.length < 4) continue;
+    for (const needle of needles) {
+      if (folded === needle || folded.includes(needle) || needle.includes(folded)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A door-level firm fills a specialised job only when its stored match names that
+ * specialisation. Three airco sponsors do not finish a CV-ketel search.
+ */
+export function storedServiceCoversJob(args: {
+  tradeId: string;
+  jobText: string;
+  elementCodes: readonly string[];
+  storedElementCodes?: readonly string[];
+  serviceMatch?: { matched: boolean; keywordsChecked?: readonly string[] };
+}): boolean {
+  const specs = jobSpecialisations(args);
+  if (specs.length === 0) return true;
+  const wanted = specs.flatMap((spec) => [spec.id, ...spec.aliases]);
+  if (termsOverlap(args.storedElementCodes ?? [], wanted)) return true;
+  const checked = args.serviceMatch?.keywordsChecked ?? [];
+  return args.serviceMatch?.matched === true && termsOverlap(checked, wanted);
 }
 
 /** Every trade id this pack subsector (or free-text) belongs to. */

@@ -2076,6 +2076,62 @@ describe("one search phase per invocation", () => {
     assert.equal(saved.public_result, null);
   });
 
+  it("keeps searching for a cv-ketel job when the stored firms are airco sponsors", async () => {
+    const expires = new Date(Date.now() + 86_400_000).toISOString();
+    const airco = (id: string, name: string, host: string) => ({
+      id,
+      name,
+      website_url: `https://${host}`,
+      email: `info@${host}`,
+      partnerTrust: {
+        status: "gevonden",
+        tradeId: "hvac",
+        postcode4: "2161",
+        score: 1,
+        elementCodes: [] as string[],
+        serviceMatch: { matched: true, keywordsChecked: ["airco", "filters", "reinigen"] },
+        facts: [
+          {
+            kind: "website",
+            sourceUrl: `https://${host}/`,
+            observedAt: new Date().toISOString(),
+            expiresAt: expires,
+            verification: "page_fetched",
+          },
+        ],
+      },
+    });
+    const store = {
+      listMissions: async () => [{ id: "m1", subsector: "local-network", notes: "" }],
+      listByMission: async () => [
+        airco("12121212-1212-4212-8212-121212121211", "Airco Bollenstreek", "aircobollenstreek.nl"),
+        airco("12121212-1212-4212-8212-121212121212", "Pro-Airco", "pro-airco.nl"),
+        airco("12121212-1212-4212-8212-121212121213", "Kroon Energie", "kroonenergie.nl"),
+      ],
+    };
+    const memory = memoryAdmin(
+      geminiJob("lookup", {
+        tradeId: "hvac",
+        placeLabel: "Lisse",
+        postcode4: "2161",
+        jobText: "Heating CV ketel, yearly routine",
+      }),
+    );
+    const result = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: store as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+    });
+    const saved = memory.read();
+    assert.equal(result.continue, true);
+    assert.equal(saved.payload.stage, "find");
+    assert.equal(saved.public_result, null);
+    assert.ok(
+      (saved.payload.progress as string[]).some((line) => line.includes("do not match this job")),
+    );
+  });
+
   it("returns stored firms when the live search keeps nobody, and no_results when nothing is stored", async () => {
     const expires = new Date(Date.now() + 86_400_000).toISOString();
     const store = {
