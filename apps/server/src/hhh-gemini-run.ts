@@ -18,6 +18,7 @@ import {
   freshCategoryCheck,
   landingOrigin,
   lookupFoundOutcome,
+  nationalDirectoryHost,
   publicHttpUrl,
   registrationMillis,
   rosterOptOutKeys,
@@ -38,7 +39,7 @@ import {
   type RosterMembership,
   type TradeId,
 } from "@h3-trust/schema";
-import { findLocalCompanies, reviewGeminiCompanies } from "./hhh-gemini-search.js";
+import { findLocalCompanies, findMissingWebsites, reviewGeminiCompanies } from "./hhh-gemini-search.js";
 import { loadPlaceRoster, readPlaceRoster, updatePlaceRoster } from "./place-roster.js";
 import { confirmPointers } from "./hhh-verify.js";
 import { fetchPage } from "./address-search-fetch.js";
@@ -436,12 +437,7 @@ async function lookup(
     );
     return "ready";
   }
-  if (cards.length > 0) {
-    payload.fromCache = true;
-    setPublic(
-      HhhPublicShortlistSchema.parse({ fromCache: true, companies: publishCards(cards) }),
-    );
-  }
+  if (cards.length > 0) payload.fromCache = true;
   if (localCheckFresh) {
     payload.stage = "fill";
     note(
@@ -456,7 +452,7 @@ async function lookup(
   note(
     payload,
     cards.length > 0
-      ? `Found ${cards.length} stored companies. Publishing those and searching for a local tie.`
+      ? `Found ${cards.length} stored companies. Searching for a local tie.`
       : "No complete local shortlist yet. Starting live candidate discovery.",
   );
   return "continue";
@@ -699,6 +695,71 @@ type ReadDomainAge = (host: string) => Promise<number | null>;
 type FetchMention = (
   url: string,
 ) => Promise<{ url: string; ok: boolean; status: number; html: string; text: string }>;
+type LookupWebsites = (args: {
+  place: string;
+  names: readonly string[];
+}) => Promise<{ sites: { name: string; website: string }[]; usage: GeminiUsage }>;
+
+const LEAD_HOST = /(?:^|\.)(?:werkspot|trustoo|zoofy|vergelijk)\.nl$/i;
+
+function sameFirm(left: string, right: string): boolean {
+  const a = foldTradeLabel(left);
+  const b = foldTradeLabel(right);
+  return Boolean(a) && a === b;
+}
+
+/** A missing website gets one lookup. The email is read from the page that names the firm. */
+async function fillMissingWebsites(
+  payload: GeminiPayload,
+  lookup: LookupWebsites,
+  fetchMention: FetchMention,
+): Promise<void> {
+  const missing = payload.found.filter((company) => !websiteHost(company.website));
+  if (missing.length === 0) return;
+  let proposed: { name: string; website: string }[] = [];
+  try {
+    const found = await lookup({
+      place: payload.placeLabel,
+      names: missing.map((company) => company.name),
+    });
+    addUsage(payload, found.usage);
+    proposed = found.sites;
+  } catch {
+    note(payload, "Website lookup did not finish.");
+    return;
+  }
+  const opened: GeminiFoundCompany[] = [];
+  for (const company of payload.found) {
+    if (websiteHost(company.website)) continue;
+    const site = proposed.find((row) => sameFirm(row.name, company.name));
+    const website = publicHttpUrl(site?.website);
+    const host = website ? websiteHost(website) : null;
+    if (!website || !host || nationalDirectoryHost(host) || LEAD_HOST.test(host)) continue;
+    let page: Awaited<ReturnType<FetchMention>> | null = null;
+    try {
+      page = await fetchMention(website);
+    } catch {
+      page = null;
+    }
+    if (!page?.ok || !companyNameOnPage(company.name, page.text)) continue;
+    company.website = website;
+    opened.push(company);
+  }
+  if (opened.length === 0) return;
+  const filled = await fillCandidateContacts(opened, payload.evidence, (url) => fetchMention(url));
+  for (const company of opened) {
+    const next = filled.candidates.find((row) => sameFirm(row.name, company.name));
+    if (!next) continue;
+    company.email = next.email;
+    company.contactUrl = next.contactUrl;
+  }
+  note(
+    payload,
+    opened.length === 1
+      ? "Website lookup filled 1 missing website."
+      : `Website lookup filled ${opened.length} missing websites.`,
+  );
+}
 
 async function readDomainAge(host: string): Promise<number | null> {
   const ctrl = new AbortController();
@@ -957,7 +1018,7 @@ async function storeFound(
   note(payload, `Returning ${companies.length} companies.`);
 }
 
-/** Save the partner list first. A failed database write must leave that list in place. */
+/** Write the partner list once. A failed store still leaves that same list in place. */
 async function commitSearchResult(
   args: { admin: SupabaseClient; store: Store; cells: PlaceCellStore; jobId: string },
   payload: GeminiPayload,
@@ -967,13 +1028,20 @@ async function commitSearchResult(
   payload.stage = "done";
   payload.lock = undefined;
   payload.lockAt = undefined;
-  await savePartnerJob(args.admin, {
-    id: args.jobId,
-    status: "ready",
-    payload: { ...payload },
-    publicResult: sealed,
-  });
-  if (!persistFound) return sealed;
+  const saveReady = async (result: HhhPublicShortlist): Promise<void> => {
+    payload.lock = undefined;
+    payload.lockAt = undefined;
+    await savePartnerJob(args.admin, {
+      id: args.jobId,
+      status: "ready",
+      payload: { ...payload },
+      publicResult: result,
+    });
+  };
+  if (!persistFound) {
+    await saveReady(sealed);
+    return sealed;
+  }
   try {
     const rosterOk = await updatePlaceRoster(args.admin, {
       postcode4: payload.postcode4,
@@ -987,14 +1055,7 @@ async function commitSearchResult(
     await storeFound({ store: args.store, cells: args.cells }, payload, (next) => {
       stored = next;
     });
-    payload.lock = undefined;
-    payload.lockAt = undefined;
-    await savePartnerJob(args.admin, {
-      id: args.jobId,
-      status: "ready",
-      payload: { ...payload },
-      publicResult: stored,
-    });
+    await saveReady(stored);
     return stored;
   } catch (err) {
     const message = err instanceof Error ? err.message : "Storing the firms failed";
@@ -1003,14 +1064,7 @@ async function commitSearchResult(
       `Saving the companies failed. The next request has to search live again. ${message}`,
     );
     payload.stage = "done";
-    payload.lock = undefined;
-    payload.lockAt = undefined;
-    await savePartnerJob(args.admin, {
-      id: args.jobId,
-      status: "ready",
-      payload: { ...payload },
-      publicResult: sealed,
-    });
+    await saveReady(sealed);
     return sealed;
   }
 }
@@ -1055,6 +1109,7 @@ export async function runGeminiFoundSlice(args: {
   reviewCompanies?: ReviewCompanies;
   readDomainAge?: ReadDomainAge;
   fetchMention?: FetchMention;
+  lookupWebsites?: LookupWebsites;
 }): Promise<{ continue: boolean; lock?: string }> {
   const job = await getPartnerJob(args.admin, args.jobId);
   if (!job || job.status === "ready" || job.status === "failed" || job.status === "no_results") {
@@ -1071,7 +1126,7 @@ export async function runGeminiFoundSlice(args: {
     id: job.id,
     status: "running",
     payload: { ...payload },
-    publicResult,
+    publicResult: null,
   });
   const saveNoResults = async (): Promise<void> => {
     payload.stage = "done";
@@ -1087,31 +1142,43 @@ export async function runGeminiFoundSlice(args: {
   try {
     if (!payload.startedAt) payload.startedAt = new Date().toISOString();
     if (payload.stage !== "store" && payload.stage !== "done" && searchExpired(payload)) {
-      if (publicResult && publicResult.companies.length > 0) {
+      const remembered = await rememberedCards(args.store, payload);
+      const listed =
+        publicResult && publicResult.companies.length > 0
+          ? publicResult
+          : provisionalList(payload, remembered);
+      if (listed.companies.length > 0) {
         note(payload, "The search reached three minutes. Returning the companies already found.");
-        await commitSearchResult(args, payload, publicResult, payload.found.length > 0);
+        await commitSearchResult(args, payload, listed, payload.found.length > 0);
         return { continue: false };
       }
       note(payload, "The search ran for three minutes without a company to return.");
       await saveNoResults();
       return { continue: false };
     }
+    publicResult = null;
     const findCompanies = args.findCompanies ?? findLocalCompanies;
     const screenSites = args.screenSites ?? screenCandidateSites;
     const reviewCompanies = args.reviewCompanies ?? reviewGeminiCompanies;
     const readAge = args.readDomainAge ?? readDomainAge;
     const fetchMention = args.fetchMention ?? ((url: string) => fetchPage(url, 8000));
+    const lookupWebsites = args.lookupWebsites ?? findMissingWebsites;
     let outcome: "continue" | "ready" | "no_results" = "continue";
     const siteStage =
       payload.stage === "check" ||
       payload.stage === "sources" ||
       payload.stage === "candidateEvidence" ||
       payload.stage === "sourceCandidates";
-    const publishVerified = async (): Promise<void> => {
+    /** Companies stay off the partner response until this slice can return them once. */
+    const releaseVerified = async (): Promise<void> => {
+      await fillMissingWebsites(payload, lookupWebsites, fetchMention);
+      if (payload.found.some((company) => companyNeedsReview(company))) {
+        payload.stage = "review";
+        note(payload, `Holding ${payload.found.length} companies for review.`);
+        return;
+      }
       publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
-      const doubt = payload.found.some((company) => companyNeedsReview(company));
-      payload.stage = doubt ? "review" : "store";
-      note(payload, `Publishing ${publicResult.companies.length} companies.`);
+      outcome = "ready";
     };
     if (payload.stage === "lookup") {
       outcome = await lookup(args.store, args.admin, payload, (next) => {
@@ -1124,18 +1191,13 @@ export async function runGeminiFoundSlice(args: {
       }
       await rememberLocalCheck(args.admin, payload);
       const localCount = payload.found.filter((company) => localFirm(company)).length;
-      publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
-      if (localCount >= 3) {
-        await publishVerified();
-      } else {
-        payload.stage = "fill";
-        note(
-          payload,
-          localCount > 0
-            ? `Publishing ${localCount} local companies and searching for more.`
-            : "No local tie yet. Searching nearby firms for the job.",
-        );
-      }
+      payload.stage = "fill";
+      note(
+        payload,
+        localCount > 0
+          ? `Found ${localCount} local companies. Searching for more.`
+          : "No local tie yet. Searching nearby firms for the job.",
+      );
     } else if (payload.stage === "fill") {
       const previous = payload.found;
       const remembered = await rememberedCards(args.store, payload);
@@ -1153,7 +1215,7 @@ export async function runGeminiFoundSlice(args: {
         publicResult = settled.result;
         outcome = settled.outcome;
       } else {
-        await publishVerified();
+        await releaseVerified();
       }
     } else if (siteStage) {
       const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
@@ -1162,14 +1224,11 @@ export async function runGeminiFoundSlice(args: {
         publicResult = settled.result;
         outcome = settled.outcome;
       } else {
-        await publishVerified();
+        await releaseVerified();
       }
     } else if (payload.stage === "review") {
       if (payload.found.length === 0 && payload.candidates.length > 0) {
-        const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
-        if (!none) {
-          publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
-        }
+        await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
       }
       if (payload.found.length === 0) {
         const settled = await finishWithoutNewFirms(args.store, payload);
@@ -1217,7 +1276,7 @@ export async function runGeminiFoundSlice(args: {
       id: job.id,
       status: "running",
       payload: { ...payload },
-      publicResult,
+      publicResult: null,
     });
     return { continue: true };
   } catch (err) {

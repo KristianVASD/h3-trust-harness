@@ -310,13 +310,6 @@ export function registerHhhShortlistRoutes(
       });
     }
     if (job.status === "failed") return c.json({ jobId: job.id, status: "failed" });
-    if (
-      job.status === "running" &&
-      isShortlistResult(job.public_result) &&
-      job.public_result.companies.length > 0
-    ) {
-      return c.json({ jobId: job.id, status: "running", ...job.public_result });
-    }
     return c.json({
       jobId: job.id,
       status: job.status,

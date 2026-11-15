@@ -352,6 +352,57 @@ export function findMessages(args: {
   ];
 }
 
+/** One question for own sites the find step left blank. The page read decides what is kept. */
+export function missingWebsiteMessages(args: {
+  place: string;
+  names: readonly string[];
+}): { role: string; content: string }[] {
+  return [
+    {
+      role: "system",
+      content: [
+        "Zoek alleen de eigen website van de genoemde bedrijven in deze plaats.",
+        "Geen telefoongids, vergelijker, social media of offerteplatform.",
+        "Verzin geen URL. Laat website leeg als je de eigen site niet hebt gevonden.",
+        'Antwoord alleen met JSON: {"companies":[{"name":"","website":""}]}',
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: [`Plaats: ${args.place}`, `Bedrijven: ${args.names.join(", ")}`].join("\n"),
+    },
+  ];
+}
+
+export function readMissingWebsites(content: string): { name: string; website: string }[] {
+  const body = parseJsonObject(content);
+  const rows = Array.isArray(body.companies) ? body.companies : [];
+  const sites: { name: string; website: string }[] = [];
+  for (const row of rows) {
+    if (!row || typeof row !== "object") continue;
+    const record = row as Record<string, unknown>;
+    const name = asText(record.name);
+    const website = asText(record.website);
+    if (name && website) sites.push({ name, website });
+  }
+  return sites;
+}
+
+export async function findMissingWebsites(args: {
+  place: string;
+  names: readonly string[];
+}): Promise<{ sites: { name: string; website: string }[]; usage: GeminiUsage }> {
+  const empty = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  if (args.names.length === 0) return { sites: [], usage: empty };
+  const { content, usage } = await ask(missingWebsiteMessages(args), { maxResults: 5 });
+  if (!content) return { sites: [], usage };
+  try {
+    return { sites: readMissingWebsites(content), usage };
+  } catch {
+    return { sites: [], usage };
+  }
+}
+
 /**
  * First question: firms on a club page. The fill round asks for nearby firms for the job.
  */

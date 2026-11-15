@@ -1891,14 +1891,14 @@ describe("one search phase per invocation", () => {
       }),
     });
     const saved = memory.read();
-    const published = saved.public_result as { companies?: { name?: string }[] };
     assert.equal(result.continue, true);
     assert.equal(result.lock, undefined);
     assert.equal(saved.status, "running");
     assert.equal(saved.payload.stage, "fill");
     assert.equal(saved.payload.lock, undefined);
     assert.equal((saved.payload.candidates as unknown[]).length, 2);
-    assert.equal(published.companies?.length, 2);
+    assert.equal((saved.payload.found as unknown[]).length, 2);
+    assert.equal(saved.public_result, null);
     assert.deepEqual(saved.payload.findCitations, ["https://jez-electro.nl/"]);
   });
 
@@ -1930,9 +1930,11 @@ describe("one search phase per invocation", () => {
     assert.equal(checked.continue, true);
     assert.equal(foundJob.read().payload.stage, "review");
     assert.equal(foundJob.read().payload.lock, undefined);
-    const published = foundJob.read().public_result as { companies?: { name?: string }[] };
-    assert.equal(published.companies?.length, 1);
-    assert.equal(published.companies?.[0]?.name, "JEZ de Jong Electro Zundert V.O.F.");
+    assert.equal(foundJob.read().public_result, null);
+    assert.equal(
+      (foundJob.read().payload.found as { name?: string }[])[0]?.name,
+      "JEZ de Jong Electro Zundert V.O.F.",
+    );
 
     const held = memoryAdmin(geminiJob("store", {
       found: [
@@ -1974,7 +1976,7 @@ describe("one search phase per invocation", () => {
     assert.equal(held.read().status, "ready");
   });
 
-  it("publishes one stored firm and continues the live search", async () => {
+  it("keeps a stored firm off the partner list while the live search continues", async () => {
     const expires = new Date(Date.now() + 86_400_000).toISOString();
     const store = {
       listMissions: async () => [{ id: "m1", subsector: "local-network", notes: "" }],
@@ -2013,17 +2015,16 @@ describe("one search phase per invocation", () => {
       jobId: "11111111-1111-4111-8111-111111111111",
     });
     const saved = memory.read();
-    const published = saved.public_result as {
-      fromCache?: boolean;
-      companies?: { name?: string; status?: string }[];
-    };
     assert.equal(result.continue, true);
     assert.equal(saved.status, "running");
     assert.equal(saved.payload.stage, "find");
-    assert.equal(published.fromCache, true);
-    assert.equal(published.companies?.length, 1);
-    assert.equal(published.companies?.[0]?.name, "Snepvangers Installatiewerken");
-    assert.equal(published.companies?.[0]?.status, "gevonden");
+    assert.equal(saved.payload.fromCache, true);
+    assert.equal(saved.public_result, null);
+    assert.ok(
+      (saved.payload.progress as string[]).some((line) =>
+        line.includes("Found 1 stored companies"),
+      ),
+    );
   });
 
   it("skips a stored company that misses a strict service match and keeps searching", async () => {
@@ -2847,8 +2848,9 @@ describe("find, verify and store", () => {
     });
     const saved = memory.read();
     assert.equal(calls, 2);
-    assert.equal(second.continue, true);
-    assert.equal(saved.payload.stage, "store");
+    assert.equal(second.continue, false);
+    assert.equal(saved.status, "ready");
+    assert.equal(saved.payload.stage, "done");
     assert.deepEqual(saved.payload.findCitations, ["https://jansenloodgieters.nl/"]);
     assert.equal((saved.payload.localOrganizations as unknown[]).length, 1);
   });
@@ -3030,13 +3032,42 @@ describe("local round then fill", () => {
         };
       },
     });
+    const held = memory.read();
+    assert.equal(calls, 1);
+    assert.equal(result.continue, true);
+    assert.equal(held.status, "running");
+    assert.equal(held.payload.stage, "fill");
+    assert.equal(held.public_result, null);
+    const filled = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: screenPassthrough,
+      readDomainAge: async () => null,
+      fetchMention: clubPage,
+      findCompanies: async (args) => {
+        calls += 1;
+        assert.equal(args.round, "fill");
+        return {
+          companies: [],
+          skipped: [],
+          raw: "",
+          parsed: true,
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+          cutOff: false,
+          citations: [],
+        };
+      },
+    });
     const saved = memory.read();
     const published = saved.public_result as {
       companies?: { name?: string; status?: string; evidence?: { sourceName?: string }[]; badges?: string[] }[];
     };
-    assert.equal(calls, 1);
-    assert.equal(result.continue, true);
-    assert.equal(saved.payload.stage, "store");
+    assert.equal(calls, 2);
+    assert.equal(filled.continue, false);
+    assert.equal(saved.status, "ready");
+    assert.equal(saved.payload.stage, "done");
     assert.deepEqual(
       published.companies?.map((company) => company.name),
       ["Lobbezoo", "Airco Bollenstreek", "Pro-Airco"],
@@ -3046,6 +3077,91 @@ describe("local round then fill", () => {
     assert.equal(published.companies?.[1]?.evidence?.[0]?.sourceName, "FC Lisse");
     assert.equal(published.companies?.some((company) => company.badges?.includes("klus_match")), false);
     assert.ok((saved.payload.drops as string[]).some((line) => line.includes("Airco Lisse")));
+  });
+
+  it("fills a missing website only when the page names the firm", async () => {
+    const memory = memoryAdmin(geminiJob("fill", { placeLabel: "Zundert", postcode4: "4881" }));
+    let asked: string[] = [];
+    const result = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: screenPassthrough,
+      readDomainAge: async () => null,
+      findCompanies: async () => ({
+        companies: [
+          {
+            name: "Snepvangers Installatiewerken",
+            website: "",
+            address: "Rustenburgstraat 6, 4881 DN Zundert",
+            phone: "0765977125",
+            email: "",
+          },
+          {
+            name: "Berg Installatie",
+            website: "",
+            address: "Bergsebaan 35, 4726 SB Heerle",
+            phone: "0164241246",
+            email: "",
+          },
+          {
+            name: "Ghost Installatie",
+            website: "",
+            address: "Molenstraat 2, 4881 AB Zundert",
+            phone: "0761234567",
+            email: "",
+          },
+        ],
+        skipped: [],
+        raw: "",
+        parsed: true,
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        cutOff: false,
+      }),
+      lookupWebsites: async (args) => {
+        asked = [...args.names];
+        return {
+          sites: [
+            { name: "Snepvangers Installatiewerken", website: "https://snepvangers-installatiewerken.nl" },
+            { name: "Berg Installatie", website: "https://www.telefoonboek.nl/berg" },
+            { name: "Ghost Installatie", website: "https://ghost-installatie.nl" },
+          ],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        };
+      },
+      fetchMention: async (url) => ({
+        url,
+        ok: true,
+        status: 200,
+        html: url.includes("snepvangers")
+          ? `<a href="mailto:info@snepvangers-installatiewerken.nl">mail</a>`
+          : "<p>Welkom</p>",
+        text: url.includes("snepvangers")
+          ? "Snepvangers Installatiewerken in Zundert"
+          : url.includes("telefoonboek")
+            ? "Berg Installatie staat in het telefoonboek"
+            : "Welkom",
+      }),
+    });
+    const saved = memory.read();
+    const found = saved.payload.found as { name?: string; website?: string; email?: string }[];
+    const snep = found.find((company) => company.name === "Snepvangers Installatiewerken");
+    const berg = found.find((company) => company.name === "Berg Installatie");
+    const ghost = found.find((company) => company.name === "Ghost Installatie");
+    assert.equal(result.continue, true);
+    assert.equal(saved.status, "running");
+    assert.equal(saved.payload.stage, "review");
+    assert.equal(saved.public_result, null);
+    assert.deepEqual(asked, [
+      "Snepvangers Installatiewerken",
+      "Berg Installatie",
+      "Ghost Installatie",
+    ]);
+    assert.match(snep?.website ?? "", /snepvangers-installatiewerken\.nl/);
+    assert.equal(snep?.email, "info@snepvangers-installatiewerken.nl");
+    assert.equal(berg?.website ?? "", "");
+    assert.equal(ghost?.website ?? "", "");
   });
 
   it("fills a roofing list under the one local sponsor and drops the virtual office", async () => {
@@ -3161,11 +3277,21 @@ describe("local round then fill", () => {
       fetchMention: clubPage,
       findCompanies,
     });
-    const afterLocal = memory.read().public_result as { companies?: { name?: string; status?: string }[] };
+    const held = (memory.read().payload.found as Parameters<typeof cardFromFound>[0]["row"][])[0];
+    const heldCard = held
+      ? cardFromFound({
+          id: "11111111-1111-4111-8111-111111111111",
+          row: held,
+          place: "Lisse",
+          tradeId: "roof",
+          observedAt: "2026-11-15T00:00:00.000Z",
+        })
+      : null;
     assert.equal(first.continue, true);
     assert.equal(memory.read().payload.stage, "fill");
-    assert.equal(afterLocal.companies?.[0]?.name, "Pieters Dakwerken");
-    assert.equal(afterLocal.companies?.[0]?.status, "lokaal_verbonden");
+    assert.equal(memory.read().public_result, null);
+    assert.equal(heldCard?.name, "Pieters Dakwerken");
+    assert.equal(heldCard?.status, "lokaal_verbonden");
     const second = await runGeminiFoundSlice({
       admin: memory.admin,
       store: { listMissions: async () => [] } as never,
@@ -3176,15 +3302,36 @@ describe("local round then fill", () => {
       fetchMention: clubPage,
       findCompanies,
     });
+    const heldRun = memory.read();
+    assert.equal(second.continue, true);
+    assert.equal(heldRun.status, "running");
+    assert.equal(heldRun.payload.stage, "review");
+    assert.equal(heldRun.public_result, null);
+    assert.equal(round, "fill");
+    assert.ok((heldRun.payload.drops as string[]).some((line) => line.includes("van der Meer")));
+    const returned = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: screenPassthrough,
+      readDomainAge: async () => 12,
+      fetchMention: clubPage,
+      findCompanies,
+      reviewCompanies: async () => ({
+        review: { companies: [] },
+        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
+        cutOff: false,
+      }),
+    });
     const saved = memory.read();
     const published = saved.public_result as { companies?: { name?: string; email?: string }[] };
-    assert.equal(second.continue, true);
-    assert.equal(round, "fill");
+    assert.equal(returned.continue, false);
+    assert.equal(saved.status, "ready");
     assert.deepEqual(
       published.companies?.map((company) => company.name),
       ["Pieters Dakwerken", "Le Noble Daken", "SVR Dakdekker"],
     );
-    assert.ok((saved.payload.drops as string[]).some((line) => line.includes("van der Meer")));
     assert.equal(published.companies?.some((company) => company.name === "ASA Dakservice"), false);
   });
 
