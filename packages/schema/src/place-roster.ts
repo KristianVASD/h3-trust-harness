@@ -34,6 +34,15 @@ export const PlaceRosterSchema = z.object({
       }),
     )
     .default([]),
+  /** One local-sponsor search per trade. A hit and a miss both stay for the roster lifetime. */
+  categoryChecks: z
+    .array(
+      z.object({
+        tradeId: z.string().min(1),
+        checkedAt: z.string().min(1),
+      }),
+    )
+    .default([]),
 });
 export type PlaceRoster = z.infer<typeof PlaceRosterSchema>;
 
@@ -88,6 +97,17 @@ export function rosterOptOutKeys(roster: PlaceRoster | null): Set<string> {
  * Merge a find onto the row for this postcode.
  * The same URL is not added twice. An opt-out already on the row stays.
  */
+export function freshCategoryCheck(
+  roster: PlaceRoster | null,
+  tradeId: string,
+  now = Date.now(),
+): boolean {
+  const row = roster?.categoryChecks.find((check) => check.tradeId === tradeId);
+  if (!row) return false;
+  const at = Date.parse(row.checkedAt);
+  return Number.isFinite(at) && now - at < PLACE_ROSTER_TTL_MS;
+}
+
 export function mergePlaceRoster(args: {
   existing: PlaceRoster | null;
   postcode4: string;
@@ -95,6 +115,7 @@ export function mergePlaceRoster(args: {
   placeLabel?: string;
   seeds: readonly RosterSeed[];
   memberships: readonly RosterMembership[];
+  categoryCheck?: { tradeId: string };
   now?: number;
 }): PlaceRoster {
   const now = args.now ?? Date.now();
@@ -142,6 +163,13 @@ export function mergePlaceRoster(args: {
     if (!seen || list.some((item) => item.name.trim().toLowerCase() === seen)) continue;
     list.push({ name: membership.companyName.trim(), observedAt: stamped });
   }
+  const checks = [...(args.existing?.categoryChecks ?? [])];
+  if (args.categoryCheck?.tradeId) {
+    const next = { tradeId: args.categoryCheck.tradeId, checkedAt: stamped };
+    const index = checks.findIndex((check) => check.tradeId === next.tradeId);
+    if (index >= 0) checks[index] = next;
+    else checks.push(next);
+  }
   const source = [...(args.existing?.sourceRegister ?? [])];
   for (const seed of args.seeds) {
     const key = rosterKey(seed.publicPage || seed.url);
@@ -162,5 +190,6 @@ export function mergePlaceRoster(args: {
     expiresAt: new Date(now + PLACE_ROSTER_TTL_MS).toISOString(),
     organizations: [...orgs.values()],
     sourceRegister: source,
+    categoryChecks: checks,
   });
 }

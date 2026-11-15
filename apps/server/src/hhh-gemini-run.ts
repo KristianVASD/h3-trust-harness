@@ -10,15 +10,19 @@ import {
   applyShortlistGates,
   cardFromFound,
   cardFromStoredFound,
+  companyNameOnPage,
   companyNeedsReview,
   domainAgeYears,
   dropWithoutProof,
   foldTradeLabel,
+  freshCategoryCheck,
+  landingOrigin,
   lookupFoundOutcome,
   publicHttpUrl,
   registrationMillis,
   rosterOptOutKeys,
   selectFreshFound,
+  tradeById,
   tradeLabel,
   websiteHost,
   type GeminiFoundCompany,
@@ -52,6 +56,7 @@ const SEARCH_BUDGET_MS = 3 * 60 * 1000;
 type GeminiStage =
   | "lookup"
   | "find"
+  | "fill"
   | "check"
   | "sources"
   | "candidateEvidence"
@@ -197,6 +202,7 @@ export function readGeminiPayload(raw: Record<string, unknown>): GeminiPayload |
   const stages: GeminiStage[] = [
     "lookup",
     "find",
+    "fill",
     "check",
     "sources",
     "candidateEvidence",
@@ -342,10 +348,13 @@ async function lookup(
   payload: GeminiPayload,
   setPublic: (result: HhhPublicShortlist) => void,
 ): Promise<"continue" | "ready"> {
+  let localCheckFresh = false;
   if (payload.postcode4) {
     const roster = await readPlaceRoster(admin, payload.postcode4);
     payload.rosterFresh = roster.fresh;
     payload.rosterOrganizations = roster.organizations;
+    const row = await loadPlaceRoster(admin, payload.postcode4, false);
+    localCheckFresh = freshCategoryCheck(row, payload.tradeId);
     note(
       payload,
       roster.fresh
@@ -368,7 +377,6 @@ async function lookup(
       const card = cardFromStoredFound(company, payload.placeLabel);
       return card ? [card] : [];
     });
-    cards.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name, "nl"));
   } catch {
     note(payload, "Stored companies could not be read. Starting live candidate discovery.");
     payload.stage = "find";
@@ -380,24 +388,33 @@ async function lookup(
     payload.stage = "done";
     note(payload, `Found ${cards.length} fresh local companies for this place. Returning those.`);
     setPublic(
-      HhhPublicShortlistSchema.parse({ fromCache: true, companies: cards.slice(0, 3) }),
+      HhhPublicShortlistSchema.parse({ fromCache: true, companies: publishCards(cards) }),
     );
     return "ready";
   }
-  if (outcome === "fill") {
+  if (cards.length > 0) {
     payload.fromCache = true;
-    payload.stage = "find";
+    setPublic(
+      HhhPublicShortlistSchema.parse({ fromCache: true, companies: publishCards(cards) }),
+    );
+  }
+  if (localCheckFresh) {
+    payload.stage = "fill";
     note(
       payload,
-      `Found ${cards.length} stored companies. Publishing those and searching for more.`,
-    );
-    setPublic(
-      HhhPublicShortlistSchema.parse({ fromCache: true, companies: cards.slice(0, 3) }),
+      cards.length > 0
+        ? `Local check is still fresh with ${cards.length} companies. Searching for more.`
+        : "Local check is still fresh and found none. Searching nearby firms for the job.",
     );
     return "continue";
   }
   payload.stage = "find";
-  note(payload, "No complete local shortlist yet. Starting live candidate discovery.");
+  note(
+    payload,
+    cards.length > 0
+      ? `Found ${cards.length} stored companies. Publishing those and searching for a local tie.`
+      : "No complete local shortlist yet. Starting live candidate discovery.",
+  );
   return "continue";
 }
 
@@ -449,7 +466,8 @@ type FindCompanies = (args: {
   jobText: string;
   place: string;
   serviceKeywords?: readonly string[];
-  broaden?: boolean;
+  round?: "local" | "fill";
+  excludeNames?: readonly string[];
 }) => Promise<
   Omit<FindResult, "citations" | "organizations"> & {
     citations?: string[];
@@ -459,51 +477,119 @@ type FindCompanies = (args: {
 type ScreenSites = typeof screenCandidateSites;
 type ReviewCompanies = typeof reviewGeminiCompanies;
 
-/** Find, then one broader retry in the same slice when the first list is empty. */
-async function findOnly(payload: GeminiPayload, findCompanies: FindCompanies): Promise<boolean> {
-  const start = payload.findAttempts ?? 0;
-  if (start >= 2) {
-    payload.found = [];
-    payload.stage = "done";
-    note(payload, "Live search was started twice and did not finish.");
+function tradeWords(payload: GeminiPayload): string[] {
+  const trade = tradeById(payload.tradeId);
+  return [
+    tradeLabel(payload.tradeId),
+    ...(trade?.aliases ?? []),
+    ...(payload.context?.serviceKeywords ?? []),
+  ];
+}
+
+function firmKey(name: string): string {
+  return foldTradeLabel(name);
+}
+
+function mergeFirms(
+  previous: readonly GeminiFoundCompany[],
+  added: readonly GeminiFoundCompany[],
+): GeminiFoundCompany[] {
+  const seen = new Set(previous.map((row) => firmKey(row.name)));
+  const extra = added.filter((row) => {
+    const key = firmKey(row.name);
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
     return true;
-  }
-  for (let attempt = start; attempt < 2; attempt += 1) {
-    payload.findAttempts = attempt + 1;
-    note(
-      payload,
-      attempt === 0
-        ? "Searching the live web for local companies."
-        : "The previous attempt found nothing usable. Searching more broadly in the region.",
-    );
-    const found = await findCompanies({
-      tradeLabel: tradeLabel(payload.tradeId),
-      jobText: payload.jobText,
-      place: searchPlace(payload),
-      serviceKeywords: payload.context?.serviceKeywords ?? [],
-      broaden: attempt > 0,
-    });
-    addUsage(payload, found.usage);
-    payload.candidates = found.companies;
-    payload.findSkips = found.skipped;
-    payload.findRaw = found.raw || undefined;
-    payload.findCitations = found.citations ?? [];
-    payload.localOrganizations = found.organizations ?? [];
-    note(
-      payload,
-      found.parsed
-        ? `Find step kept ${found.companies.length} companies${found.skipped.length ? `, skipped ${found.skipped.length}` : ""}.`
-        : "Find step reply was not usable JSON.",
-    );
-    noteCutOff(payload, "Find", found.cutOff);
-    if (payload.candidates.length > 0) break;
-  }
-  if (payload.candidates.length === 0) {
-    payload.found = [];
-    payload.stage = "done";
-    return true;
-  }
-  return false;
+  });
+  return [...previous, ...extra];
+}
+
+async function rememberLocalCheck(
+  admin: SupabaseClient,
+  payload: GeminiPayload,
+): Promise<void> {
+  const ok = await updatePlaceRoster(admin, {
+    postcode4: payload.postcode4,
+    gemeente: payload.gemeente,
+    placeLabel: payload.placeLabel,
+    seeds: payload.localOrganizations,
+    memberships: rosterMemberships(payload.found),
+    categoryCheck: { tradeId: payload.tradeId },
+  });
+  if (!ok) note(payload, "Place roster was not updated.");
+}
+
+async function askFind(
+  payload: GeminiPayload,
+  findCompanies: FindCompanies,
+  round: "local" | "fill",
+  excludeNames: readonly string[],
+): Promise<boolean> {
+  payload.findAttempts = (payload.findAttempts ?? 0) + 1;
+  note(
+    payload,
+    round === "local"
+      ? "Searching club and association pages for this trade."
+      : "Searching nearby firms for the job.",
+  );
+  const found = await findCompanies({
+    tradeLabel: tradeLabel(payload.tradeId),
+    jobText: payload.jobText,
+    place: searchPlace(payload),
+    serviceKeywords: payload.context?.serviceKeywords ?? [],
+    round,
+    excludeNames,
+  });
+  addUsage(payload, found.usage);
+  const excluded = new Set(excludeNames.map((name) => firmKey(name)));
+  payload.candidates = found.companies.filter((row) => !excluded.has(firmKey(row.name)));
+  payload.findSkips = found.skipped;
+  payload.findRaw = found.raw || undefined;
+  payload.findCitations = found.citations ?? [];
+  const seenOrg = new Set(payload.localOrganizations.map((org) => org.url));
+  payload.localOrganizations = [
+    ...payload.localOrganizations,
+    ...(found.organizations ?? []).filter((org) => !seenOrg.has(org.url)),
+  ];
+  note(
+    payload,
+    found.parsed
+      ? `Find step kept ${payload.candidates.length} companies${found.skipped.length ? `, skipped ${found.skipped.length}` : ""}.`
+      : "Find step reply was not usable JSON.",
+  );
+  noteCutOff(payload, "Find", found.cutOff);
+  return found.parsed;
+}
+
+function localFirm(row: GeminiFoundCompany): boolean {
+  return row.hits.some(
+    (hit) =>
+      hit.kind === "local_org" ||
+      hit.kind === "ov" ||
+      hit.kind === "sport" ||
+      hit.kind === "festivity",
+  );
+}
+
+async function openLandingHomes(
+  candidates: readonly GeminiCandidate[],
+  place: string,
+  fetchMention: FetchMention,
+): Promise<GeminiCandidate[]> {
+  return Promise.all(
+    candidates.map(async (candidate) => {
+      const origin = landingOrigin(candidate.website, place);
+      if (!origin) return candidate;
+      let page: Awaited<ReturnType<FetchMention>> | null = null;
+      try {
+        page = await fetchMention(origin);
+      } catch {
+        page = null;
+      }
+      if (!page?.ok || !companyNameOnPage(candidate.name, page.text)) return candidate;
+      return { ...candidate, website: origin };
+    }),
+  );
 }
 
 /** Site, domain age and pointer pages. A firm stays only with a verified fact. */
@@ -533,6 +619,11 @@ async function verifyCandidates(
     rosterOptOutKeys(roster),
     fetchMention,
   );
+  payload.candidates = await openLandingHomes(
+    payload.candidates,
+    payload.placeLabel,
+    fetchMention,
+  );
   const gatedEmpty = await gateCandidates(payload, readAge);
   if (!gatedEmpty) {
     const proved = dropWithoutProof(payload.found);
@@ -541,7 +632,6 @@ async function verifyCandidates(
     payload.candidates = proved.kept;
   }
   if (payload.found.length === 0) {
-    payload.stage = "done";
     note(payload, "No company kept a verified fact.");
     return true;
   }
@@ -617,6 +707,7 @@ async function gateCandidates(
     candidates: payload.candidates,
     place: payload.placeLabel,
     domainAgeByHost: await domainAges(payload.candidates, readAge),
+    tradeWords: tradeWords(payload),
   });
   payload.drops = [...payload.drops, ...gated.dropped];
   payload.found = gated.kept;
@@ -754,10 +845,16 @@ function publishCards(
   });
   const proved = (card: (typeof unique)[number]) =>
     card.status === "lokaal_verbonden" ? 1 : 0;
+  const jobMatch = (card: (typeof unique)[number]) =>
+    card.badges.includes("klus_match") ? 1 : 0;
+  const site = (card: (typeof unique)[number]) => (card.website?.trim() ? 1 : 0);
   return unique
     .sort(
       (a, b) =>
-        proved(b) - proved(a) || (b.sourceCount ?? b.score) - (a.sourceCount ?? a.score),
+        proved(b) - proved(a) ||
+        jobMatch(b) - jobMatch(a) ||
+        site(b) - site(a) ||
+        (b.sourceCount ?? b.score) - (a.sourceCount ?? a.score),
     )
     .slice(0, 3);
 }
@@ -976,20 +1073,42 @@ export async function runGeminiFoundSlice(args: {
         publicResult = next;
       });
     } else if (payload.stage === "find" || (payload.stage === "sources" && payload.candidates.length === 0)) {
-      const finished = await findOnly(payload, findCompanies);
-      if (finished) {
+      await askFind(payload, findCompanies, "local", []);
+      if (payload.candidates.length > 0) {
+        await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
+      }
+      await rememberLocalCheck(args.admin, payload);
+      const localCount = payload.found.filter((company) => localFirm(company)).length;
+      publicResult = provisionalList(payload, await rememberedCards(args.store, payload));
+      if (localCount >= 3) {
+        await publishVerified();
+      } else {
+        payload.stage = "fill";
+        note(
+          payload,
+          localCount > 0
+            ? `Publishing ${localCount} local companies and searching for more.`
+            : "No local tie yet. Searching nearby firms for the job.",
+        );
+      }
+    } else if (payload.stage === "fill") {
+      const previous = payload.found;
+      const remembered = await rememberedCards(args.store, payload);
+      const exclude = [...previous.map((row) => row.name), ...remembered.map((card) => card.name)];
+      await askFind(payload, findCompanies, "fill", exclude);
+      if (payload.candidates.length > 0) {
+        payload.found = [];
+        await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
+        payload.found = mergeFirms(previous, payload.found);
+      } else {
+        payload.found = previous;
+      }
+      if (payload.found.length === 0) {
         const settled = await finishWithoutNewFirms(args.store, payload);
         publicResult = settled.result;
         outcome = settled.outcome;
       } else {
-        const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);
-        if (none) {
-          const settled = await finishWithoutNewFirms(args.store, payload);
-          publicResult = settled.result;
-          outcome = settled.outcome;
-        } else {
-          await publishVerified();
-        }
+        await publishVerified();
       }
     } else if (siteStage) {
       const none = await verifyCandidates(args.admin, payload, screenSites, readAge, fetchMention);

@@ -338,6 +338,7 @@ export type GeminiUsage = {
 };
 
 const LEAD_HOST = /(?:^|\.)(?:werkspot|trustoo|zoofy|vergelijk)\.nl$/i;
+const GUIDE_HOST = /gids|eendakdekker|dakdekkeraanhuis|dakdekkers-kosten/i;
 /** 080, 084, 085, 087, 088, 090 and 097. A 06 stays usable. */
 const SERVICE_SWITCHBOARD = /^(?:08[04578]|090|097)/;
 /** Same five-year line as the recommendation gate. A young domain is not proof. */
@@ -396,6 +397,11 @@ export function reviewFoundFirms(proposed: readonly GeminiCandidate[]): {
       skipped.push(`${name}: lead site`);
       continue;
     }
+    const ownSite = host && GUIDE_HOST.test(host) ? "" : (website ?? "");
+    if (host && !ownSite && !phone && !address) {
+      skipped.push(`${name}: guide site`);
+      continue;
+    }
     if (host && seen.has(host)) {
       skipped.push(`${name}: duplicate website`);
       continue;
@@ -404,11 +410,11 @@ export function reviewFoundFirms(proposed: readonly GeminiCandidate[]): {
       skipped.push(`${name}: no website, phone, or address`);
       continue;
     }
-    if (host) seen.add(host);
+    if (host && ownSite) seen.add(host);
     kept.push({
       ...row,
       name,
-      website: website ?? "",
+      website: ownSite,
       address,
       phone: listed.phone || phone,
       email: row.email.trim(),
@@ -547,8 +553,11 @@ export function applyReviewDecision(
       continue;
     }
     const reason = verdict.hard_reject_reason?.trim() ?? "";
-    if (!verdict.keep && REVIEW_DROP_REASONS.has(reason)) {
-      dropped.push(`${company.name}: ${reason}`);
+    const foldedReason = foldTradeLabel(reason);
+    const dutchReject =
+      foldedReason.includes("vakmismatch") || foldedReason.includes("platform");
+    if (!verdict.keep && (REVIEW_DROP_REASONS.has(reason) || dutchReject || !verdict.job_fit)) {
+      dropped.push(`${company.name}: ${reason || "clear_trade_mismatch"}`);
       continue;
     }
     const flags = [
@@ -754,12 +763,76 @@ function emailHost(email: string): string | null {
   return websiteHost(email.slice(at + 1));
 }
 
+/** A personal mailbox at an old Dutch provider is not a different company. */
+const LEGACY_MAIL = /^(?:xs4all|ziggo|kpnmail|hetnet|planet|quicknet|tele2|online|casema|upcmail|kpn|zonnet)\.nl$/i;
+
 function domainsDiffer(website: string, email: string): boolean {
   const site = websiteHost(website);
   const mail = emailHost(email);
   if (!site || !mail) return false;
+  if (LEGACY_MAIL.test(mail)) return false;
   if (site === mail || site.endsWith(`.${mail}`) || mail.endsWith(`.${site}`)) return false;
   return true;
+}
+
+/** The place sits in the path, so the homepage of that host is the page to read. */
+export function landingOrigin(website: string, place: string): string | null {
+  if (!placeInUrlPath(website, place)) return null;
+  try {
+    const url = new URL(
+      website.trim().includes("://") ? website.trim() : `https://${website.trim()}`,
+    );
+    if (url.pathname === "/" || url.pathname === "") return null;
+    return `${url.protocol}//${url.host}/`;
+  } catch {
+    return null;
+  }
+}
+
+function compact(value: string): string {
+  return foldTradeLabel(value).replace(/\s+/g, "");
+}
+
+/** The name or the host is the trade plus the place, as in Airco Lisse or aircolisse.nl. */
+export function tradePlaceName(args: {
+  name: string;
+  website: string;
+  place: string;
+  tradeWords: readonly string[];
+}): boolean {
+  const place = placeToken(args.place);
+  if (place.length < 4) return false;
+  const words = args.tradeWords
+    .map((word) => compact(word))
+    .filter((word) => word.length >= 4 && word !== place);
+  if (words.length === 0) return false;
+  const host = websiteHost(args.website);
+  const hostLabel = host ? compact(host.split(".").slice(0, -1).join(" ")) : "";
+  const targets = [compact(args.name), hostLabel].filter(Boolean);
+  return targets.some((target) =>
+    words.some(
+      (word) => target === `${word}${place}` || target === `${place}${word}`,
+    ),
+  );
+}
+
+export function virtualOffice(args: {
+  address: string;
+  riskFlags?: readonly string[];
+}): boolean {
+  const hay = foldTradeLabel(`${args.address} ${(args.riskFlags ?? []).join(" ")}`);
+  return hay.includes("postadres") || hay.includes("geen bezoekadres");
+}
+
+function localPage(candidate: GeminiCandidate): boolean {
+  if (candidate.pointerVerified) return true;
+  return (candidate.verifiedHits ?? []).some(
+    (hit) =>
+      hit.kind === "local_org" ||
+      hit.kind === "ov" ||
+      hit.kind === "sport" ||
+      hit.kind === "festivity",
+  );
 }
 
 /** A city landing page: the place is the page, and there is no street address there. */
@@ -797,13 +870,31 @@ export function applyShortlistGates(args: {
   candidates: readonly GeminiCandidate[];
   place: string;
   domainAgeByHost: Readonly<Record<string, number | null>>;
+  tradeWords?: readonly string[];
 }): { kept: GeminiFoundCompany[]; dropped: string[] } {
   const kept: GeminiFoundCompany[] = [];
   const dropped: string[] = [];
+  const tradeWords = args.tradeWords ?? [];
   for (const candidate of args.candidates) {
     const listed = chooseListedPhone(candidate.phone);
     if (listed.serviceOnly) {
       dropped.push(`${candidate.name}: service number`);
+      continue;
+    }
+    if (virtualOffice({ address: candidate.address, riskFlags: candidate.riskFlags })) {
+      dropped.push(`${candidate.name}: virtual office`);
+      continue;
+    }
+    if (
+      !localPage(candidate) &&
+      tradePlaceName({
+        name: candidate.name,
+        website: candidate.website,
+        place: args.place,
+        tradeWords,
+      })
+    ) {
+      dropped.push(`${candidate.name}: trade place name`);
       continue;
     }
     if (
@@ -856,11 +947,19 @@ function proofHit(row: GeminiFoundCompany): boolean {
   return row.hits.some((hit) => PROOF_HIT_KINDS.has(hit.kind));
 }
 
-/** A homepage, a confirmed domain age, or a fetched pointer. A model pointer alone is not enough. */
+function phoneAndStreet(row: GeminiFoundCompany): boolean {
+  if (canonicalWebsite(row.website)) return false;
+  const phones = dutchPhoneDigits(row.phone);
+  if (phones.length === 0 || phones.every((phone) => SERVICE_SWITCHBOARD.test(phone))) return false;
+  return hasStreetAddress(row.address, "plaats");
+}
+
+/** A homepage, a confirmed domain age, a fetched pointer, or a named firm with a street and a direct number. */
 export function hasVerifiedFact(row: GeminiFoundCompany): boolean {
   if (canonicalWebsite(row.website)) return true;
   if (row.domainAgeYears != null && row.domainAgeYears >= FOUND_MIN_DOMAIN_YEARS) return true;
-  return proofHit(row);
+  if (proofHit(row)) return true;
+  return phoneAndStreet(row);
 }
 
 /** Review only a firm with a risk flag, or with nothing beyond a website. */
@@ -1057,11 +1156,22 @@ export function derivePublicCard(args: {
   riskFlags?: readonly string[];
   serviceMatched?: boolean;
   recommended?: boolean;
+  /** A family firm with a street and a direct number, and no site of its own. */
+  phoneListed?: boolean;
   now?: number;
 }): DerivedPublicCard | null {
   const now = args.now ?? Date.now();
   const facts = args.facts.filter((fact) => factCountsForCache(fact, args.website, now));
-  if (facts.length === 0) return null;
+  if (facts.length === 0) {
+    if (!args.phoneListed || !hasStreetAddress(args.address ?? "", args.place ?? "")) return null;
+    return {
+      status: "gevonden",
+      badges: ["adres_aanwezig", "beperkt_bewijs"],
+      score: roundScore(0.6),
+      sourceCount: 1,
+      evidence: [],
+    };
+  }
   const local = facts.filter((fact) => LOCAL_FACT_KINDS.has(fact.kind));
   const branche = facts.filter((fact) => fact.kind === "branche");
   const rdap = facts.filter(
@@ -1135,6 +1245,7 @@ export function cardFromFound(args: {
     place: args.place,
     riskFlags: args.row.riskFlags,
     serviceMatched: args.row.serviceMatch?.matched === true,
+    phoneListed: phoneAndStreet(args.row),
     now: Date.parse(args.observedAt),
   });
   if (!derived) return null;

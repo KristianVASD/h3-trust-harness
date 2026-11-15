@@ -63,6 +63,23 @@ type Completion = {
 
 /** Reply room for a test run. The model is not told this number. */
 const OUTPUT_TOKENS = 20_000;
+/** Find may open club pages and nearby towns. Review stays on the smaller default. */
+const FIND_WEB_RESULTS = 20;
+
+/** The body of a find call. Thinking stays off for every other call. */
+export function findCompletionBody(
+  messages: { role: string; content: string }[],
+  options: { maxResults?: number; reasoning?: boolean; maxTokens?: number } = {},
+): Record<string, unknown> {
+  return {
+    messages,
+    plugins: [{ id: "web", max_results: options.maxResults ?? 5 }],
+    provider: { sort: "price" },
+    temperature: 0.1,
+    max_tokens: options.maxTokens ?? OUTPUT_TOKENS,
+    reasoning: { enabled: options.reasoning === true },
+  };
+}
 
 function readUsage(value: unknown): GeminiUsage {
   const row =
@@ -122,17 +139,12 @@ async function complete(body: Record<string, unknown>): Promise<Completion> {
 
 async function ask(
   messages: { role: string; content: string }[],
-  options: { maxResults?: number; maxTokens?: number } = {},
+  options: { maxResults?: number; maxTokens?: number; reasoning?: boolean } = {},
 ): Promise<Completion> {
   const model = geminiModel();
   const withWeb = {
     model,
-    messages,
-    plugins: [{ id: "web", max_results: options.maxResults ?? 5 }],
-    provider: { sort: "price" },
-    temperature: 0.1,
-    max_tokens: options.maxTokens ?? OUTPUT_TOKENS,
-    reasoning: { enabled: false },
+    ...findCompletionBody(messages, options),
   };
   try {
     return await complete(withWeb);
@@ -145,7 +157,7 @@ async function ask(
       messages,
       temperature: 0.1,
       max_tokens: options.maxTokens ?? OUTPUT_TOKENS,
-      reasoning: { enabled: false },
+      reasoning: { enabled: options.reasoning === true },
     });
   }
 }
@@ -275,33 +287,37 @@ export function proposedCandidates(raw: Record<string, unknown>): GeminiCandidat
   return out;
 }
 
-/**
- * First question: up to ten plausible local firms. This is discovery, not proof.
- */
-export async function findLocalCompanies(args: {
+const FIND_JSON =
+  'Antwoord alleen met JSON: {"companies":[{"name":"","address":"","website":"","phone":"","email":"","candidate_basis":[""],"risk_flags":[""],"source_urls":{"website":"","phone":"","address":""},"local_mention":{"organization":"","kind":"ov","role":"","source_url":""},"branche_membership":{"organization":"","source_url":""}}],"local_organizations":[{"name":"","url":"","kind":"sport","public_page":""}]}';
+
+/** The two find prompts. The club page does not have to mention the repair. */
+export function findMessages(args: {
   tradeLabel: string;
   jobText: string;
   place: string;
   serviceKeywords?: readonly string[];
-  broaden?: boolean;
-}): Promise<{
-  companies: GeminiCandidate[];
-  skipped: string[];
-  raw: string;
-  parsed: boolean;
-  usage: GeminiUsage;
-  cutOff: boolean;
-  citations: string[];
-  organizations: LocalOrganizationSeed[];
-}> {
+  round?: "local" | "fill";
+  excludeNames?: readonly string[];
+}): { role: string; content: string }[] {
   const jobLine =
     args.jobText.trim() ||
     `particulier onderhoud door een ${args.tradeLabel.toLowerCase()}`;
   const keywords = (args.serviceKeywords ?? []).map((word) => word.trim()).filter(Boolean);
-  const messages = [
-    {
-      role: "system",
-      content: [
+  const excluded = (args.excludeNames ?? []).map((name) => name.trim()).filter(Boolean);
+  const local = args.round !== "fill";
+  const system = local
+    ? [
+        "Maak een kandidatenlijst, geen betrouwbaarheidsoordeel.",
+        "Zoek vakbedrijven in of om de plaats die deze klus voor een woonhuis doen en waarvan de bedrijfsnaam staat op de site van een ondernemersvereniging, sportclub of lokaal jaarfeest.",
+        "Open die pagina. Zet in local_mention de club, de rol en de URL. De clubpagina hoeft de klus niet te noemen.",
+        "Adres en telefoon alleen overnemen van de eigen site. Verzin geen bedrijf of URL.",
+        "Neem een bedrijf met alleen een 085- of 088-nummer niet op.",
+        "Geen tussenpersonen, vergelijkers of offerteplatforms.",
+        "Een URL is een pointer, geen bewijs. Zet source_urls alleen als je de pagina echt hebt gezien.",
+        "local_organizations zijn de publieke pagina's van die clubs en verenigingen, los van de bedrijven.",
+        FIND_JSON,
+      ]
+    : [
         "Maak een kandidatenlijst, geen betrouwbaarheidsoordeel.",
         "Vind maximaal 10 echte vakbedrijven die fysiek gevestigd zijn in of nabij de gevraagde plaats en de klus voor particulieren uitvoeren.",
         "Geef voorkeur aan een unieke bedrijfsnaam, eigen website, volledig vestigingsadres, lokaal of direct 06-nummer, zichtbare eigenaar/team/historie en diensten die bij de kluswoorden passen.",
@@ -312,25 +328,55 @@ export async function findLocalCompanies(args: {
         "Een URL is een pointer, geen bewijs. Zet source_urls alleen als je de pagina echt hebt gezien.",
         "local_mention is een ondernemersvereniging, sportclub of feestcommissie waar de bedrijfsnaam op staat. kind is ov, sport of festivity.",
         "branche_membership is een brancheorganisatie waar het bedrijf lid van is.",
-        "local_organizations zijn de publieke pagina's van die clubs en verenigingen, los van de bedrijven.",
-        'Antwoord alleen met JSON: {"companies":[{"name":"","address":"","website":"","phone":"","email":"","candidate_basis":[""],"risk_flags":[""],"source_urls":{"website":"","phone":"","address":""},"local_mention":{"organization":"","kind":"ov","role":"","source_url":""},"branche_membership":{"organization":"","source_url":""}}],"local_organizations":[{"name":"","url":"","kind":"sport","public_page":""}]}',
-      ].join("\n"),
-    },
-    {
-      role: "user",
-      content: [
+        FIND_JSON,
+      ];
+  const user = local
+    ? [
         `Plaats: ${args.place}`,
         `Vak: ${args.tradeLabel}`,
         `Klus: ${jobLine}`,
-        "Vind lokale bedrijven die een huishouden hiervoor kan inhuren.",
+        "Zoek de bedrijven in deze categorie waarvan de naam op een club- of verenigingspagina staat. De clubpagina hoeft de reparatie niet te noemen.",
         `Kluswoorden: ${keywords.join(", ")}`,
-        ...(args.broaden
-          ? ["De vorige poging gaf niets bruikbaars. Zoek breder in de regio."]
-          : []),
-      ].join("\n"),
-    },
+      ]
+    : [
+        `Plaats: ${args.place}`,
+        `Vak: ${args.tradeLabel}`,
+        `Klus: ${jobLine}`,
+        "Vind vakbedrijven in de omliggende plaatsen met een eigen site, een straat en een lokaal of 06-nummer. Een clubpagina is hier niet verplicht.",
+        ...(excluded.length > 0 ? [`Niet opnieuw opnemen: ${excluded.join(", ")}`] : []),
+        `Kluswoorden: ${keywords.join(", ")}`,
+      ];
+  return [
+    { role: "system", content: system.join("\n") },
+    { role: "user", content: user.join("\n") },
   ];
-  const { content, urls, usage, cutOff } = await ask(messages, { maxResults: 10 });
+}
+
+/**
+ * First question: firms on a club page. The fill round asks for nearby firms for the job.
+ */
+export async function findLocalCompanies(args: {
+  tradeLabel: string;
+  jobText: string;
+  place: string;
+  serviceKeywords?: readonly string[];
+  round?: "local" | "fill";
+  excludeNames?: readonly string[];
+}): Promise<{
+  companies: GeminiCandidate[];
+  skipped: string[];
+  raw: string;
+  parsed: boolean;
+  usage: GeminiUsage;
+  cutOff: boolean;
+  citations: string[];
+  organizations: LocalOrganizationSeed[];
+}> {
+  const messages = findMessages(args);
+  const { content, urls, usage, cutOff } = await ask(messages, {
+    maxResults: FIND_WEB_RESULTS,
+    reasoning: true,
+  });
   if (!content) {
     throw new Error(
       "Find step returned no company list. The model used the whole reply before the JSON.",

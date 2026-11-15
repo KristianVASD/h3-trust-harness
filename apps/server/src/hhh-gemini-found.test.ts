@@ -12,7 +12,11 @@ import {
   derivePublicCard,
   dropWithoutProof,
   foundFacts,
+  freshCategoryCheck,
   mergePlaceRoster,
+  rejectPlaceLanding,
+  serviceKeywords,
+  tradePlaceName,
   chooseSiteEmail,
   chooseListedPhone,
   citedLocalHits,
@@ -38,6 +42,7 @@ import {
   runGeminiFoundSlice,
 } from "./hhh-gemini-run.js";
 import { confirmPointers } from "./hhh-verify.js";
+import { findCompletionBody, findMessages } from "./hhh-gemini-search.js";
 import { fillCandidateContacts, screenCandidateSites } from "./site-contact.js";
 import { readPlaceRoster } from "./place-roster.js";
 import {
@@ -1890,7 +1895,7 @@ describe("one search phase per invocation", () => {
     assert.equal(result.continue, true);
     assert.equal(result.lock, undefined);
     assert.equal(saved.status, "running");
-    assert.equal(saved.payload.stage, "review");
+    assert.equal(saved.payload.stage, "fill");
     assert.equal(saved.payload.lock, undefined);
     assert.equal((saved.payload.candidates as unknown[]).length, 2);
     assert.equal(published.companies?.length, 2);
@@ -2111,6 +2116,15 @@ describe("one search phase per invocation", () => {
       cutOff: false,
     });
     const withStore = memoryAdmin(geminiJob("find", { tradeId: "hvac", placeLabel: "Zundert", postcode4: "4881" }));
+    const searching = await runGeminiFoundSlice({
+      admin: withStore.admin,
+      store: store as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      findCompanies: emptyFind,
+    });
+    assert.equal(searching.continue, true);
+    assert.equal(withStore.read().payload.stage, "fill");
     const kept = await runGeminiFoundSlice({
       admin: withStore.admin,
       store: store as never,
@@ -2126,6 +2140,14 @@ describe("one search phase per invocation", () => {
     assert.equal(keptPublic.companies?.length, 1);
 
     const withoutStore = memoryAdmin(geminiJob("find"));
+    const stillSearching = await runGeminiFoundSlice({
+      admin: withoutStore.admin,
+      store: store as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      findCompanies: emptyFind,
+    });
+    assert.equal(stillSearching.continue, true);
     const none = await runGeminiFoundSlice({
       admin: withoutStore.admin,
       store: store as never,
@@ -2401,7 +2423,7 @@ describe("find, verify and store", () => {
     assert.equal(proposedOrganizations(body)[0]?.publicPage, "https://fclisse.nl/sponsors");
   });
 
-  it("keeps a firm without a site when the club page names it, and drops it when nothing checks out", async () => {
+  it("keeps a firm without a site when the club page names it, and keeps a street and phone when it does not", async () => {
     const [named] = await confirmPointers([phoneOnly], new Set(), async () => ({
       url: "https://fclisse.nl/sponsors",
       ok: true,
@@ -2434,8 +2456,17 @@ describe("find, verify and store", () => {
     const empty = dropWithoutProof(
       applyShortlistGates({ place: "Lisse", domainAgeByHost: {}, candidates: [missed!] }).kept,
     );
-    assert.equal(empty.kept.length, 0);
-    assert.ok(empty.dropped[0]?.includes("insufficient_evidence"));
+    assert.equal(empty.kept.length, 1);
+    assert.equal(empty.kept[0]?.hits.length, 0);
+    const plain = cardFromFound({
+      id: "33333333-3333-4333-8333-333333333334",
+      row: empty.kept[0]!,
+      place: "Lisse",
+      tradeId: "bath",
+      observedAt,
+    });
+    assert.equal(plain?.status, "gevonden");
+    assert.equal(plain?.evidence.length, 0);
   });
 
   it("sets klus_match from a homepage keyword and leaves the badge off without a hit", async () => {
@@ -2521,7 +2552,8 @@ describe("find, verify and store", () => {
     const proved = dropWithoutProof(
       applyShortlistGates({ place: "Lisse", domainAgeByHost: {}, candidates: [row!] }).kept,
     );
-    assert.equal(proved.kept.length, 0);
+    assert.equal(proved.kept.length, 1);
+    assert.equal(proved.kept[0]?.hits.length, 0);
   });
 
   it("removes a clear trade mismatch and keeps a review that gives no such reason", () => {
@@ -2553,10 +2585,24 @@ describe("find, verify and store", () => {
     assert.equal(dropped.kept.length, 0);
     assert.ok(dropped.dropped[0]?.includes("clear_trade_mismatch"));
     const held = applyReviewDecision([firm], {
-      companies: [{ ...verdict, hard_reject_reason: null }],
+      companies: [{ ...verdict, job_fit: true, hard_reject_reason: null }],
     });
     assert.equal(held.kept.length, 1);
     assert.ok(held.kept[0]?.riskFlags?.includes("review_hold"));
+    const dutch = applyReviewDecision([firm], {
+      companies: [
+        {
+          ...verdict,
+          job_fit: true,
+          hard_reject_reason: "Duidelijke vakmismatch: bandencentrum, geen airco-installateur",
+        },
+      ],
+    });
+    assert.equal(dutch.kept.length, 0);
+    const unfit = applyReviewDecision([firm], {
+      companies: [{ ...verdict, job_fit: false, hard_reject_reason: null }],
+    });
+    assert.equal(unfit.kept.length, 0);
     const card = cardFromFound({
       id: "33333333-3333-4333-8333-333333333336",
       row: held.kept[0]!,
@@ -2644,13 +2690,14 @@ describe("find, verify and store", () => {
     assert.equal(young.kept[0]?.hits[0]?.kind, "local_org");
   });
 
-  it("retries a find once, more broadly, and keeps the second citation list", async () => {
+  it("keeps an empty local round and lets the fill round bring the citation list", async () => {
     let calls = 0;
     const memory = memoryAdmin(
       geminiJob("find", {
         tradeId: "electro",
         placeLabel: "Lisse",
         postcode4: "2161",
+        jobText: "Groepenkast vervangen",
         context: {
           placeLabel: "Lisse",
           postcode4: "2161",
@@ -2664,7 +2711,54 @@ describe("find, verify and store", () => {
         },
       }),
     );
-    const result = await runGeminiFoundSlice({
+    const findCompanies = async (args: {
+      round?: string;
+      serviceKeywords?: readonly string[];
+      jobText?: string;
+    }) => {
+      calls += 1;
+      if (calls === 1) {
+        assert.equal(args.round, "local");
+        assert.deepEqual(args.serviceKeywords ?? [], ["groepenkast"]);
+        return {
+          companies: [],
+          skipped: [],
+          raw: "",
+          parsed: true,
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          cutOff: false,
+          citations: ["https://oude.example/"],
+        };
+      }
+      assert.equal(args.round, "fill");
+      assert.match(args.jobText ?? "", /Groepenkast/);
+      return {
+        companies: [
+          {
+            name: "Jansen Loodgieters",
+            website: "https://jansenloodgieters.nl",
+            address: "Heereweg 4, Lisse",
+            phone: "0252411111",
+            email: "",
+          },
+        ],
+        skipped: [],
+        raw: "",
+        parsed: true,
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        cutOff: false,
+        citations: ["https://jansenloodgieters.nl/"],
+        organizations: [
+          {
+            name: "FC Lisse",
+            url: "https://fclisse.nl",
+            kind: "sport" as const,
+            publicPage: "https://fclisse.nl/sponsors",
+          },
+        ],
+      };
+    };
+    const first = await runGeminiFoundSlice({
       admin: memory.admin,
       store: { listMissions: async () => [] } as never,
       cells: {} as never,
@@ -2676,29 +2770,198 @@ describe("find, verify and store", () => {
         contactOnly: 0,
       }),
       readDomainAge: async () => 12,
+      findCompanies,
+    });
+    assert.equal(calls, 1);
+    assert.equal(first.continue, true);
+    assert.equal(memory.read().payload.stage, "fill");
+    const second = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: async (candidates) => ({
+        candidates: [...candidates],
+        drops: [],
+        filled: 0,
+        contactOnly: 0,
+      }),
+      readDomainAge: async () => 12,
+      findCompanies,
+    });
+    const saved = memory.read();
+    assert.equal(calls, 2);
+    assert.equal(second.continue, true);
+    assert.equal(saved.payload.stage, "store");
+    assert.deepEqual(saved.payload.findCitations, ["https://jansenloodgieters.nl/"]);
+    assert.equal((saved.payload.localOrganizations as unknown[]).length, 1);
+  });
+});
+
+describe("local round then fill", () => {
+  const screenPassthrough = async (candidates: readonly GeminiCandidate[]) => ({
+    candidates: [...candidates],
+    drops: [] as string[],
+    filled: 0,
+    contactOnly: 0,
+  });
+  const clubPage = async () => ({
+    url: "https://club.example/sponsors",
+    ok: true,
+    status: 200,
+    html: "",
+    text: "Lobbezoo is hoofdsponsor van v.v. Kagia. Airco Bollenstreek is sponsor van FC Lisse. Pro-Airco is sponsor van FC Lisse. Kroon Energie is sponsor van FC Lisse. Pieters Dakwerken is sponsor van FC Lisse.",
+  });
+
+  it("does not treat a function word as a job keyword", () => {
+    const words = serviceKeywords({
+      tradeId: "hvac",
+      jobText: "Filters schoonmaken voor het koelseizoen",
+      elementCodes: [],
+    });
+    assert.equal(words.includes("voor"), false);
+    assert.ok(words.includes("filters"));
+  });
+
+  it("builds a find call that thinks and may read twenty pages", () => {
+    const body = findCompletionBody([{ role: "user", content: "Lisse" }], {
+      maxResults: 20,
+      reasoning: true,
+    });
+    assert.equal((body.reasoning as { enabled: boolean }).enabled, true);
+    assert.equal((body.plugins as { max_results: number }[])[0]?.max_results, 20);
+    const fill = findMessages({
+      place: "Lisse",
+      tradeLabel: "Dakdekkers",
+      jobText: "Lekkage plat dak repareren",
+      round: "fill",
+      excludeNames: ["Pieters Dakwerken"],
+    });
+    const user = fill[1]?.content ?? "";
+    assert.match(user, /Lekkage plat dak repareren/);
+    assert.match(user, /Pieters Dakwerken/);
+    const local = findMessages({
+      place: "Lisse",
+      tradeLabel: "Installateurs W",
+      jobText: "Airco filters reinigen",
+      round: "local",
+    });
+    assert.match(local[1]?.content ?? "", /clubpagina hoeft de reparatie niet te noemen/i);
+  });
+
+  it("keeps a personal xs4all address and a 0252 number", () => {
+    assert.equal(
+      rejectPlaceLanding({
+        website: "https://svr-aannemingsbedrijf.nl",
+        email: "siemrijn@xs4all.nl",
+        address: "Sassenheim",
+        place: "Lisse",
+      }),
+      false,
+    );
+    assert.equal(chooseListedPhone("0252 798 230").serviceOnly, false);
+    assert.equal(
+      tradePlaceName({
+        name: "Kroon Energie",
+        website: "https://kroonenergie.nl",
+        place: "Lisse",
+        tradeWords: ["airco", "installateur"],
+      }),
+      false,
+    );
+  });
+
+  it("publishes three airco sponsors and drops Airco Lisse without a club page", async () => {
+    let calls = 0;
+    const memory = memoryAdmin(
+      geminiJob("find", {
+        tradeId: "hvac",
+        placeLabel: "Lisse",
+        postcode4: "2161",
+        jobText: "Airco filters reinigen voor het koelseizoen",
+        context: {
+          placeLabel: "Lisse",
+          postcode4: "2161",
+          lat: 52.25,
+          lon: 4.55,
+          tradeId: "hvac",
+          tradeLabel: "Installateurs W",
+          elementCodes: [],
+          jobText: "Airco filters reinigen voor het koelseizoen",
+          serviceKeywords: ["airco", "filters", "reinigen"],
+        },
+      }),
+    );
+    const result = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: screenPassthrough,
+      readDomainAge: async () => null,
+      fetchMention: clubPage,
       findCompanies: async (args) => {
         calls += 1;
-        if (calls === 1) {
-          assert.deepEqual(args.serviceKeywords ?? [], ["groepenkast"]);
-          assert.equal(args.broaden, false);
-          return {
-            companies: [],
-            skipped: [],
-            raw: "",
-            parsed: true,
-            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-            cutOff: false,
-            citations: ["https://oude.example/"],
-          };
-        }
-        assert.equal(args.broaden, true);
+        assert.equal(args.round, "local");
         return {
           companies: [
             {
-              name: "Jansen Loodgieters",
-              website: "https://jansenloodgieters.nl",
-              address: "Heereweg 4, Lisse",
-              phone: "0252411111",
+              name: "Lobbezoo",
+              website: "https://lobbezoo.nl",
+              address: "Vennestraat 54 E, 2161 LE Lisse",
+              phone: "0252414836",
+              email: "",
+              localMention: {
+                organization: "v.v. Kagia",
+                kind: "sport" as const,
+                role: "hoofdsponsor",
+                sourceUrl: "https://kagia.nl/sponsors",
+              },
+            },
+            {
+              name: "Airco Bollenstreek",
+              website: "https://aircobollenstreek.nl",
+              address: "Meer en Duin 54T, 2163 HC Lisse",
+              phone: "0252287000",
+              email: "",
+              localMention: {
+                organization: "FC Lisse",
+                kind: "sport" as const,
+                role: "sponsor",
+                sourceUrl: "https://fclisse.nl/sponsors",
+              },
+            },
+            {
+              name: "Pro-Airco",
+              website: "https://pro-airco.nl",
+              address: "Vennestraat 36J, 2161 LE Lisse",
+              phone: "0252420370",
+              email: "",
+              localMention: {
+                organization: "FC Lisse",
+                kind: "sport" as const,
+                role: "sponsor",
+                sourceUrl: "https://fclisse.nl/pro-airco",
+              },
+            },
+            {
+              name: "Kroon Energie",
+              website: "https://kroonenergie.nl",
+              address: "Heereweg 337A, 2161 BL Lisse",
+              phone: "0252411000",
+              email: "",
+              localMention: {
+                organization: "FC Lisse",
+                kind: "sport" as const,
+                role: "sponsor",
+                sourceUrl: "https://fclisse.nl/kroon",
+              },
+            },
+            {
+              name: "Airco Lisse",
+              website: "https://aircolisse.com",
+              address: "Heereweg 347, 2161 CA Lisse",
+              phone: "0252798247",
               email: "",
             },
           ],
@@ -2707,23 +2970,181 @@ describe("find, verify and store", () => {
           parsed: true,
           usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
           cutOff: false,
-          citations: ["https://jansenloodgieters.nl/"],
-          organizations: [
-            {
-              name: "FC Lisse",
-              url: "https://fclisse.nl",
-              kind: "sport" as const,
-              publicPage: "https://fclisse.nl/sponsors",
-            },
-          ],
+          citations: ["https://kagia.nl/sponsors"],
         };
       },
     });
     const saved = memory.read();
-    assert.equal(calls, 2);
+    const published = saved.public_result as {
+      companies?: { name?: string; status?: string; evidence?: { sourceName?: string }[]; badges?: string[] }[];
+    };
+    assert.equal(calls, 1);
     assert.equal(result.continue, true);
     assert.equal(saved.payload.stage, "store");
-    assert.deepEqual(saved.payload.findCitations, ["https://jansenloodgieters.nl/"]);
-    assert.equal((saved.payload.localOrganizations as unknown[]).length, 1);
+    assert.deepEqual(
+      published.companies?.map((company) => company.name),
+      ["Lobbezoo", "Airco Bollenstreek", "Pro-Airco"],
+    );
+    assert.equal(published.companies?.[0]?.status, "lokaal_verbonden");
+    assert.equal(published.companies?.[0]?.evidence?.[0]?.sourceName, "v.v. Kagia");
+    assert.equal(published.companies?.[1]?.evidence?.[0]?.sourceName, "FC Lisse");
+    assert.equal(published.companies?.some((company) => company.badges?.includes("klus_match")), false);
+    assert.ok((saved.payload.drops as string[]).some((line) => line.includes("Airco Lisse")));
+  });
+
+  it("fills a roofing list under the one local sponsor and drops the virtual office", async () => {
+    let round = "";
+    const memory = memoryAdmin(
+      geminiJob("find", {
+        tradeId: "roof",
+        placeLabel: "Lisse",
+        postcode4: "2161",
+        jobText: "Lekkage plat dak repareren",
+        context: {
+          placeLabel: "Lisse",
+          postcode4: "2161",
+          lat: 52.25,
+          lon: 4.55,
+          tradeId: "roof",
+          tradeLabel: "Dakdekkers",
+          elementCodes: [],
+          jobText: "Lekkage plat dak repareren",
+          serviceKeywords: ["lekkage", "dak"],
+        },
+      }),
+    );
+    const findCompanies = async (args: {
+      round?: string;
+      jobText?: string;
+      excludeNames?: readonly string[];
+    }) => {
+      round = args.round ?? "";
+      if (args.round !== "fill") {
+        return {
+          companies: [
+            {
+              name: "Pieters Dakwerken",
+              website: "https://pietersdakwerken.nl",
+              address: "Heereweg 10, 2161 AB Lisse",
+              phone: "0252411223",
+              email: "",
+              localMention: {
+                organization: "FC Lisse",
+                kind: "sport" as const,
+                role: "sponsor",
+                sourceUrl: "https://fclisse.nl/pieters",
+              },
+            },
+          ],
+          skipped: [],
+          raw: "",
+          parsed: true,
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          cutOff: false,
+          citations: ["https://fclisse.nl/pieters"],
+        };
+      }
+      assert.match(args.jobText ?? "", /Lekkage plat dak repareren/);
+      assert.ok(args.excludeNames?.includes("Pieters Dakwerken"));
+      return {
+        companies: [
+          {
+            name: "Le Noble Daken",
+            website: "https://dakenenonderhoud.nl",
+            address: "Vennestraat 56c, 2161 LE Lisse",
+            phone: "0252798230",
+            email: "andre@dakenenonderhoud.nl",
+            serviceMatch: { matched: true, snippet: "platte daken", keywordsChecked: ["lekkage"] },
+          },
+          {
+            name: "SVR Dakdekker",
+            website: "https://svr-aannemingsbedrijf.nl",
+            address: "Jagtlustkade 1c, 2171 AG Sassenheim",
+            phone: "0640540707",
+            email: "siemrijn@xs4all.nl",
+            serviceMatch: { matched: true, snippet: "dakdekker", keywordsChecked: ["dak"] },
+          },
+          {
+            name: "Dakservice van der Meer",
+            website: "https://dakservicevdmeer.nl",
+            address: "Rozenprieelstraat 25, 2012 ZC Haarlem",
+            phone: "0683537080",
+            email: "info@dakservicevdmeer.nl",
+            riskFlags: ["geen bezoekadres"],
+          },
+          {
+            name: "ASA Dakservice",
+            website: "https://asadakservice.nl",
+            address: "Bennebroekerdijk 246H, 2142 LE Cruquius",
+            phone: "0627415173",
+            email: "info@asadakservice.nl",
+          },
+          {
+            name: "Dakbedekkingsbedrijf Ter Laak",
+            website: "",
+            address: "Gieterij 8, 2211 XK Noordwijkerhout",
+            phone: "0252370910",
+            email: "",
+          },
+        ],
+        skipped: [],
+        raw: "",
+        parsed: true,
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+        cutOff: false,
+        citations: ["https://dakenenonderhoud.nl/"],
+      };
+    };
+    const first = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: screenPassthrough,
+      readDomainAge: async () => 12,
+      fetchMention: clubPage,
+      findCompanies,
+    });
+    const afterLocal = memory.read().public_result as { companies?: { name?: string; status?: string }[] };
+    assert.equal(first.continue, true);
+    assert.equal(memory.read().payload.stage, "fill");
+    assert.equal(afterLocal.companies?.[0]?.name, "Pieters Dakwerken");
+    assert.equal(afterLocal.companies?.[0]?.status, "lokaal_verbonden");
+    const second = await runGeminiFoundSlice({
+      admin: memory.admin,
+      store: { listMissions: async () => [] } as never,
+      cells: {} as never,
+      jobId: "11111111-1111-4111-8111-111111111111",
+      screenSites: screenPassthrough,
+      readDomainAge: async () => 12,
+      fetchMention: clubPage,
+      findCompanies,
+    });
+    const saved = memory.read();
+    const published = saved.public_result as { companies?: { name?: string; email?: string }[] };
+    assert.equal(second.continue, true);
+    assert.equal(round, "fill");
+    assert.deepEqual(
+      published.companies?.map((company) => company.name),
+      ["Pieters Dakwerken", "Le Noble Daken", "SVR Dakdekker"],
+    );
+    assert.ok((saved.payload.drops as string[]).some((line) => line.includes("van der Meer")));
+    assert.equal(published.companies?.some((company) => company.name === "ASA Dakservice"), false);
+  });
+
+  it("remembers a local check for ninety days", () => {
+    const now = Date.parse("2026-11-15T00:00:00.000Z");
+    const roster = mergePlaceRoster({
+      existing: null,
+      postcode4: "2161",
+      placeLabel: "Lisse",
+      seeds: [],
+      memberships: [],
+      categoryCheck: { tradeId: "roof" },
+      now,
+    });
+    assert.equal(freshCategoryCheck(roster, "roof", now + 1000), true);
+    assert.equal(freshCategoryCheck(roster, "hvac", now + 1000), false);
+    assert.equal(freshCategoryCheck(roster, "roof", now + 91 * 24 * 60 * 60 * 1000), false);
   });
 });

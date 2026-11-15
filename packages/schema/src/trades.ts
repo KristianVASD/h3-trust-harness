@@ -94,9 +94,43 @@ export function tradeLabel(id: string): string {
 
 const SERVICE_KEYWORD_CAP = 12;
 
+/** Job words that describe the sentence, not the trade. "voor" must not match every page. */
+const JOB_STOPWORDS = new Set([
+  "voor",
+  "naar",
+  "deze",
+  "door",
+  "over",
+  "onder",
+  "maar",
+  "ook",
+  "zijn",
+  "geen",
+  "nog",
+  "weer",
+  "hier",
+  "daar",
+  "toen",
+  "want",
+  "dus",
+  "toch",
+  "heel",
+  "meer",
+  "veel",
+  "wordt",
+  "hebben",
+]);
+
 function pushKeyword(out: string[], seen: Set<string>, value: string, minLength: number): void {
   const folded = foldTradeLabel(value);
-  if (folded.length < minLength || seen.has(folded) || out.length >= SERVICE_KEYWORD_CAP) return;
+  if (
+    folded.length < minLength ||
+    JOB_STOPWORDS.has(folded) ||
+    seen.has(folded) ||
+    out.length >= SERVICE_KEYWORD_CAP
+  ) {
+    return;
+  }
   seen.add(folded);
   out.push(folded);
 }

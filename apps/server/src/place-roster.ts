@@ -68,9 +68,11 @@ export async function updatePlaceRoster(
     placeLabel?: string;
     seeds: readonly RosterSeed[];
     memberships: readonly RosterMembership[];
+    categoryCheck?: { tradeId: string };
   },
 ): Promise<boolean> {
-  if (!args.postcode4 || (args.seeds.length === 0 && args.memberships.length === 0)) {
+  const marking = Boolean(args.categoryCheck?.tradeId);
+  if (!args.postcode4 || (args.seeds.length === 0 && args.memberships.length === 0 && !marking)) {
     return true;
   }
   try {
@@ -82,6 +84,7 @@ export async function updatePlaceRoster(
       placeLabel: args.placeLabel,
       seeds: args.seeds,
       memberships: args.memberships,
+      categoryCheck: args.categoryCheck,
     });
     const { error } = await admin.from("place_rosters").upsert(
       {
