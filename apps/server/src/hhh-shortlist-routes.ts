@@ -4,7 +4,6 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   buildShortlistContext,
   HhhRecommendationRequestSchema,
-  HhhRecommendationResultSchema,
   HhhShortlistRequestSchema,
 } from "@h3-trust/schema";
 import type { Store } from "@h3-trust/store";
@@ -27,6 +26,7 @@ import {
   toDeskJob,
 } from "./hhh-shortlist-jobs.js";
 import { runHhhShortlistSlice } from "./hhh-shortlist-run.js";
+import { approveRecommendJob, rejectRecommendJob } from "./recommendation-run.js";
 import {
   geocodePendingSources,
   parseLocalSourceCsv,
@@ -368,27 +368,32 @@ export function registerHhhShortlistRoutes(
           tradeId: input.tradeId,
           name: input.name,
           phone: input.phone,
-          email: input.email,
+          email: input.email ?? "",
+          website: input.website,
+          recommenderRef: input.recommenderRef ?? "",
+          residentReason: input.reason ?? "",
           stage: "resolve",
           lock: randomUUID(),
           lockAt: new Date().toISOString(),
-          website: "",
           host: "",
           pageTitle: "",
+          pageText: "",
           foundEmails: [],
           phones: [],
           listedPhone: "",
-          inviteTo: "",
           siteLoaded: false,
           nameOnPage: false,
-          tradeMatch: false,
+          tradeMatch: true,
           fakeLocal: false,
-          geographicPhone: false,
-          areaKnown: false,
-          areaMatched: false,
+          leadHost: false,
+          platformHost: false,
+          phoneClass: "none",
+          establishment: "none",
+          streetAddress: false,
           domainAgeYears: null,
           placeInIdentity: false,
           localMention: null,
+          review: "open",
           reasons: [],
           notes: [],
           progress: [],
@@ -420,23 +425,44 @@ export function registerHhhShortlistRoutes(
       return c.json({ error: "Recommendation job not found" }, 404);
     }
     nudgeIdleShortlist({ store: deps.store, admin: deps.admin, cells: deps.cells }, job);
-    if (job.status === "ready") {
-      const result = HhhRecommendationResultSchema.safeParse(
-        job.public_result ?? job.payload.result,
-      );
-      if (result.success) {
-        return c.json({ jobId: job.id, status: "ready", ...result.data });
-      }
-      return c.json({
-        jobId: job.id,
-        status: "ready",
-        outcome: "withheld",
-        company: null,
-        invite: "skipped",
-      });
+    if (job.status === "failed") {
+      return c.json({ jobId: job.id, status: "failed", requestId: job.request_id });
     }
-    if (job.status === "failed") return c.json({ jobId: job.id, status: "failed" });
-    return c.json({ jobId: job.id, status: job.status });
+    return c.json({ jobId: job.id, status: "accepted", requestId: job.request_id });
+  });
+
+  app.post("/api/control/hhh-recommend/:jobId/approve", async (c) => {
+    if (!isAdmin(c.get("auth"))) return c.json({ error: "Admin only" }, 403);
+    if (!deps.admin) return c.json(engineUnavailable(), 503);
+    try {
+      const job = await approveRecommendJob({
+        admin: deps.admin,
+        store: deps.store,
+        cells: deps.cells,
+        jobId: c.req.param("jobId"),
+      });
+      return c.json({ job });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not approve the recommendation";
+      const status = message === "Recommendation job not found" ? 404 : 409;
+      return c.json({ error: message }, status);
+    }
+  });
+
+  app.post("/api/control/hhh-recommend/:jobId/reject", async (c) => {
+    if (!isAdmin(c.get("auth"))) return c.json({ error: "Admin only" }, 403);
+    if (!deps.admin) return c.json(engineUnavailable(), 503);
+    try {
+      const job = await rejectRecommendJob({
+        admin: deps.admin,
+        jobId: c.req.param("jobId"),
+      });
+      return c.json({ job });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Could not reject the recommendation";
+      const status = message === "Recommendation job not found" ? 404 : 409;
+      return c.json({ error: message }, status);
+    }
   });
 
   app.get("/api/control/hhh-shortlist", async (c) => {

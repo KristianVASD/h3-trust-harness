@@ -65,6 +65,30 @@
   margin-top: 1.5rem;
 }
 
+.control-tabs {
+  display: flex;
+  gap: 0.4rem;
+  margin-top: 1.25rem;
+}
+
+.control-tab {
+  padding: 0.35rem 0.7rem;
+  border: 1px solid var(--line, #c9c0ae);
+  background: transparent;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-soft, #6b6458);
+  cursor: pointer;
+}
+
+.control-tab.active {
+  border-color: var(--teal, #0f6e56);
+  color: var(--teal, #0f6e56);
+  background: rgba(15, 110, 86, 0.08);
+}
+
 .place-stage-row {
   display: flex;
   flex-wrap: wrap;

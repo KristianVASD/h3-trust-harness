@@ -120,7 +120,10 @@ export const HhhRecommendationRequestSchema = z
     tradeId: TradeIdSchema,
     name: z.string().trim().min(2).max(120),
     phone: z.string().trim().min(8).max(24),
-    email: z.string().trim().email().max(120),
+    website: z.string().trim().min(4).max(300),
+    recommenderRef: z.string().trim().min(8).max(64).optional(),
+    email: z.string().trim().email().max(120).optional(),
+    reason: z.string().trim().max(400).optional(),
   })
   .refine((value) => Boolean(value.postcode4 || value.gemeente), {
     message: "postcode4 or gemeente is required",
@@ -137,6 +140,61 @@ export const HhhRecommendationResultSchema = z
     message: "A published recommendation includes the company card",
   });
 export type HhhRecommendationResult = z.infer<typeof HhhRecommendationResultSchema>;
+
+/** The only body HHH publishes. Rejection and doubt stay on this side. */
+export const HhhRecommendApprovedSchema = z.object({
+  requestId: z.string().trim().min(1).max(120),
+  jobId: z.string().trim().min(1).max(80).optional(),
+  outcome: z.literal("approved"),
+  company: z.object({
+    id: z.string().trim().min(1).max(80),
+    name: z.string().trim().min(1).max(120),
+    phone: z.string().trim().min(1).max(24).nullable(),
+    email: z.string().trim().min(1).max(120).nullable(),
+    website: z.string().trim().min(4).max(300),
+    tradeId: TradeIdSchema,
+    place: z.string().trim().min(1).max(80).nullable(),
+    status: z.literal("lokaal_verbonden"),
+    badges: z
+      .array(z.enum(["vestiging_gecontroleerd", "adres_aanwezig"]))
+      .max(2),
+  }),
+});
+export type HhhRecommendApproved = z.infer<typeof HhhRecommendApprovedSchema>;
+
+export function recommendApprovedBody(args: {
+  requestId: string;
+  jobId?: string;
+  id: string;
+  name: string;
+  phone?: string | null;
+  email?: string | null;
+  website: string;
+  tradeId: TradeId;
+  place?: string | null;
+  vestigingChecked: boolean;
+  streetAddress: boolean;
+}): HhhRecommendApproved {
+  const badges: Array<"vestiging_gecontroleerd" | "adres_aanwezig"> = [];
+  if (args.vestigingChecked) badges.push("vestiging_gecontroleerd");
+  if (args.streetAddress) badges.push("adres_aanwezig");
+  return HhhRecommendApprovedSchema.parse({
+    requestId: args.requestId,
+    ...(args.jobId ? { jobId: args.jobId } : {}),
+    outcome: "approved",
+    company: {
+      id: args.id,
+      name: args.name,
+      phone: args.phone?.trim() || null,
+      email: args.email?.trim() || null,
+      website: args.website,
+      tradeId: args.tradeId,
+      place: args.place?.trim() || null,
+      status: "lokaal_verbonden",
+      badges,
+    },
+  });
+}
 
 function hostListed(host: string, list: readonly string[]): boolean {
   const name = host.replace(/^www\./i, "").toLowerCase();
@@ -164,6 +222,22 @@ export function companySiteFromEmail(email: string):
   const website = canonicalWebsite(host);
   if (!website) return { ok: false, reason: "invalid_email" };
   return { ok: true, host: websiteHost(website) ?? host, website };
+}
+
+/** The company site is the website HandyHouseHelp sends. Email is not the site. */
+export function companySiteFromWebsite(website: string):
+  | { ok: true; host: string; website: string; platform: boolean }
+  | { ok: false; reason: "invalid_website" | "lead_host" } {
+  const canonical = canonicalWebsite(website);
+  const host = canonical ? websiteHost(canonical) : null;
+  if (!canonical || !host) return { ok: false, reason: "invalid_website" };
+  if (hostListed(host, LEAD_HOSTS)) return { ok: false, reason: "lead_host" };
+  return {
+    ok: true,
+    host,
+    website: canonical,
+    platform: hostListed(host, PLATFORM_HOSTS),
+  };
 }
 
 export function tradeIdentityNames(tradeId: string): string[] {
@@ -217,6 +291,58 @@ function normalizeNlPhone(raw: string): string | null {
   else if (digits.startsWith("31") && digits.length >= 11) digits = `0${digits.slice(2)}`;
   if (!digits.startsWith("0") || digits.length < 10) return null;
   return digits;
+}
+
+export type NlPhoneKind = "geographic" | "mobile" | "national";
+
+export type RecommendPhoneClass = "geographic" | "mobile" | "national" | "mixed" | "none";
+
+function classifyDigits(digits: string): NlPhoneKind | null {
+  if (!digits.startsWith("0")) return null;
+  if (digits.startsWith("06")) return digits.length === 10 ? "mobile" : null;
+  if (/^08[04578]/.test(digits) || /^090/.test(digits) || digits.startsWith("097")) {
+    return digits.length === 10 || digits.length === 11 ? "national" : null;
+  }
+  return digits.length === 10 ? "geographic" : null;
+}
+
+export function classifyNlPhone(raw: string): NlPhoneKind | null {
+  const digits = normalizeNlPhone(raw);
+  if (!digits) return null;
+  return classifyDigits(digits);
+}
+
+/** Every Dutch number in the submitted phone and on the page, including 06 and 085. */
+export function collectNlPhones(parts: readonly string[]): string[] {
+  const found = new Set<string>();
+  for (const part of parts) {
+    const direct = normalizeNlPhone(part);
+    if (direct && classifyDigits(direct)) found.add(direct);
+    for (const match of part.matchAll(/(?:\+31|0031|0)(?:[\s()./-]*\d){8,12}/g)) {
+      const phone = normalizeNlPhone(match[0] ?? "");
+      if (phone && classifyDigits(phone)) found.add(phone);
+    }
+  }
+  return [...found];
+}
+
+/**
+ * 085/088 alone is a hard signal. 085/088 next to a 06 or a geographic number is mixed.
+ * A 06 or a netnummer on its own is not a national switchboard.
+ */
+export function recommendPhoneClass(parts: readonly string[]): RecommendPhoneClass {
+  const kinds = new Set<NlPhoneKind>();
+  for (const phone of collectNlPhones(parts)) {
+    const kind = classifyDigits(phone);
+    if (kind) kinds.add(kind);
+  }
+  if (kinds.size === 0) return "none";
+  const national = kinds.has("national");
+  const direct = kinds.has("mobile") || kinds.has("geographic");
+  if (national && direct) return "mixed";
+  if (national) return "national";
+  if (kinds.has("geographic")) return "geographic";
+  return "mobile";
 }
 
 /** Geographic numbers on a page. Mobile and national switchboards are left out. */
@@ -282,6 +408,7 @@ export type RecommendationSignals = {
   localMention: boolean;
 };
 
+/** Strict gate kept for the search-style checks. A resident recommendation uses decideRecommendReview. */
 export function decideRecommendation(signals: RecommendationSignals): {
   publish: boolean;
   status: "geverifieerd" | "lokaal_verbonden" | null;
@@ -313,6 +440,93 @@ export function decideRecommendation(signals: RecommendationSignals): {
     reasons,
     notes,
   };
+}
+
+const OFFICE_RENTAL = [
+  /\bregus\b/i,
+  /\bspacesworks\b/i,
+  /\bspaces\b/i,
+  /\biwg\b/i,
+  /\btribes\b/i,
+  /\bwework\b/i,
+  /\bworkspot\b/i,
+  /\bhnk\b/i,
+  /virtueel kantoor/i,
+  /virtueel bedrijfsadres/i,
+  /virtual office/i,
+  /kantoorverhuur/i,
+  /flexplek/i,
+  /flexwerkplek/i,
+];
+
+const OFFICE_UNCERTAIN = [/\bpostbus\b/i, /postadres/i];
+
+const BUSINESS_UNIT = [/bedrijfsunit/i, /bedrijventerrein/i, /bedrijvenpark/i];
+
+export type EstablishmentClue = "office_rental" | "business_unit" | "uncertain" | "none";
+
+/** A flex office is their establishment. A bedrijfsunit is not. */
+export function establishmentClue(text: string): EstablishmentClue {
+  const rental = OFFICE_RENTAL.some((pattern) => pattern.test(text));
+  const unit = BUSINESS_UNIT.some((pattern) => pattern.test(text));
+  const uncertain = OFFICE_UNCERTAIN.some((pattern) => pattern.test(text));
+  if (rental) return "office_rental";
+  if (unit) return "business_unit";
+  if (uncertain) return "uncertain";
+  return "none";
+}
+
+export function pageHasStreet(text: string): boolean {
+  return /\b[\p{L}]{3,}(?:straat|laan|weg|plein|kade|dijk|singel|gracht|hof|dreef|steeg|baan)\s+\d{1,5}\b/iu.test(
+    text,
+  );
+}
+
+export type RecommendVerdict = "goed" | "afkeur" | "twijfel";
+
+export type RecommendReviewSignals = {
+  siteLoaded: boolean;
+  nameOnPage: boolean;
+  nameOnLocalPage: boolean;
+  tradeMatch: boolean;
+  fakeLocal: boolean;
+  leadHost: boolean;
+  phoneClass: RecommendPhoneClass;
+  establishment: EstablishmentClue;
+  localMention: boolean;
+};
+
+export type RecommendReview = {
+  verdict: RecommendVerdict;
+  reasons: string[];
+  notes: string[];
+};
+
+/**
+ * Resident recommendations. A 06 and a young firm can pass.
+ * Only a national switchboard, a flex office, or a hard fraud signal is afkeur.
+ * Goed still needs a local page. Anything unfinished stays twijfel for a person.
+ */
+export function decideRecommendReview(signals: RecommendReviewSignals): RecommendReview {
+  const reasons: string[] = [];
+  const notes: string[] = [];
+  if (signals.leadHost) reasons.push("lead_host");
+  if (signals.fakeLocal) reasons.push("fake_local");
+  if (signals.siteLoaded && !signals.tradeMatch) reasons.push("trade_mismatch");
+  if (signals.phoneClass === "national") reasons.push("national_phone");
+  if (signals.establishment === "office_rental") reasons.push("office_rental");
+  if (reasons.length > 0) return { verdict: "afkeur", reasons, notes };
+
+  if (!signals.siteLoaded) reasons.push("site_unreachable");
+  else if (!signals.nameOnPage && !signals.nameOnLocalPage) reasons.push("name_missing");
+  if (signals.phoneClass === "mixed") reasons.push("mixed_phone");
+  if (signals.phoneClass === "none") reasons.push("phone_unread");
+  if (signals.establishment === "uncertain") reasons.push("office_uncertain");
+  if (!signals.localMention) reasons.push("no_local_page");
+  if (signals.establishment === "business_unit") notes.push("business_unit");
+  if (signals.phoneClass === "mobile") notes.push("mobile_phone");
+  if (reasons.length > 0) return { verdict: "twijfel", reasons, notes };
+  return { verdict: "goed", reasons, notes };
 }
 
 /** A club, association, or festivity page that names this company, not its own site or a directory. */

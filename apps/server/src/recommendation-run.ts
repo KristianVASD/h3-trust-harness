@@ -1,34 +1,33 @@
 import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
-  HhhRecommendationResultSchema,
+  RECOMMENDATION_MIN_DOMAIN_YEARS,
   acceptLocalPage,
   companiesWithLocalMention,
   companyNameOnPage,
-  companySiteFromEmail,
-  decideRecommendation,
+  companySiteFromWebsite,
+  decideRecommendReview,
   domainAgeYears,
-  emailsInPage,
-  geographicPhones,
-  inviteAddress,
-  knownAreaCodes,
-  matchingGeographicPhone,
-  phoneMatchesArea,
+  establishmentClue,
+  pageHasStreet,
   placeInSiteIdentity,
-  recommendationCard,
-  recommendationLetter,
+  recommendApprovedBody,
+  recommendPhoneClass,
   registrationMillis,
   tradeIdentityNames,
   tradeLabel,
-  type HhhRecommendationResult,
-  type RecommendationSignals,
+  type EstablishmentClue,
+  type RecommendPhoneClass,
+  type RecommendReviewSignals,
+  type RecommendVerdict,
   type TradeId,
 } from "@h3-trust/schema";
 import type { Store } from "@h3-trust/store";
 import { fetchPage, pageBlocked } from "./address-search-fetch.js";
 import { assessCompany } from "./company-assess.js";
 import { checkLocalMentions } from "./hhh-gemini-search.js";
-import { getPartnerJob, savePartnerJob } from "./hhh-shortlist-jobs.js";
+import { postRecommendApproved } from "./hhh-recommend-callback.js";
+import { getPartnerJob, savePartnerJob, toDeskJob, type HhhDeskJob } from "./hhh-shortlist-jobs.js";
 import { storeRecommendation } from "./hhh-shortlist-persist.js";
 import type { PlaceCellStore } from "./place-cell-store.js";
 
@@ -41,6 +40,8 @@ type LocalMention = {
   url: string;
   sourceName: string;
 };
+
+type RecommendReviewState = "open" | "goedgekeurd" | "afgekeurd";
 
 type RecommendPayload = {
   route: "recommend-check";
@@ -55,31 +56,38 @@ type RecommendPayload = {
   name: string;
   phone: string;
   email: string;
+  recommenderRef?: string;
+  residentReason?: string;
   stage: RecommendStage;
   lock?: string;
   lockAt?: string;
   website: string;
   host: string;
   pageTitle: string;
+  pageText: string;
   foundEmails: string[];
   phones: string[];
   listedPhone: string;
-  inviteTo: string;
   siteLoaded: boolean;
   nameOnPage: boolean;
   tradeMatch: boolean;
   fakeLocal: boolean;
-  geographicPhone: boolean;
-  areaKnown: boolean;
-  areaMatched: boolean;
+  leadHost: boolean;
+  platformHost: boolean;
+  phoneClass: RecommendPhoneClass;
+  establishment: EstablishmentClue;
+  streetAddress: boolean;
   domainAgeYears: number | null;
   placeInIdentity: boolean;
   earlyReason?: string;
   localMention: LocalMention | null;
+  verdict?: RecommendVerdict;
+  review: RecommendReviewState;
+  companyId?: string;
+  hhhNotifiedAt?: string;
+  hhhNotifyError?: string;
   reasons: string[];
   notes: string[];
-  letter?: { to: string; subject: string; text: string };
-  result?: HhhRecommendationResult;
   progress: string[];
   lastError?: string;
 };
@@ -107,8 +115,8 @@ export function readRecommendPayload(raw: Record<string, unknown>): RecommendPay
   if (raw.route !== "recommend-check") return null;
   const tradeId = asString(raw.tradeId);
   const name = asString(raw.name);
-  const email = asString(raw.email);
-  if (!tradeId || !name || !email) return null;
+  if (!tradeId || !name) return null;
+  const email = asString(raw.email) ?? "";
   const stages: RecommendStage[] = ["resolve", "site", "gates", "mention", "store", "done"];
   const stage = stages.includes(raw.stage as RecommendStage)
     ? (raw.stage as RecommendStage)
@@ -128,16 +136,21 @@ export function readRecommendPayload(raw: Record<string, unknown>): RecommendPay
       localMention = { kind, url, sourceName };
     }
   }
-  const letter = raw.letter;
-  let storedLetter: RecommendPayload["letter"];
-  if (letter && typeof letter === "object") {
-    const row = letter as Record<string, unknown>;
-    const to = asString(row.to);
-    const subject = asString(row.subject);
-    const text = asString(row.text);
-    if (to && subject && text) storedLetter = { to, subject, text };
-  }
-  const parsedResult = HhhRecommendationResultSchema.safeParse(raw.result);
+  const phoneClasses: RecommendPhoneClass[] = [
+    "geographic",
+    "mobile",
+    "national",
+    "mixed",
+    "none",
+  ];
+  const establishments: EstablishmentClue[] = [
+    "office_rental",
+    "business_unit",
+    "uncertain",
+    "none",
+  ];
+  const verdicts: RecommendVerdict[] = ["goed", "afkeur", "twijfel"];
+  const reviews: RecommendReviewState[] = ["open", "goedgekeurd", "afgekeurd"];
   return {
     route: "recommend-check",
     requestId: asString(raw.requestId) ?? "",
@@ -151,31 +164,46 @@ export function readRecommendPayload(raw: Record<string, unknown>): RecommendPay
     name,
     phone: asString(raw.phone) ?? "",
     email,
+    recommenderRef: asString(raw.recommenderRef),
+    residentReason: asString(raw.residentReason),
     stage,
     lock: asString(raw.lock),
     lockAt: asString(raw.lockAt),
     website: asString(raw.website) ?? "",
     host: asString(raw.host) ?? "",
     pageTitle: asString(raw.pageTitle) ?? "",
+    pageText: asString(raw.pageText)?.slice(0, 8000) ?? "",
     foundEmails: asStringList(raw.foundEmails).slice(0, 12),
     phones: asStringList(raw.phones).slice(0, 8),
     listedPhone: asString(raw.listedPhone) ?? "",
-    inviteTo: asString(raw.inviteTo) ?? "",
     siteLoaded: raw.siteLoaded === true,
     nameOnPage: raw.nameOnPage === true,
     tradeMatch: raw.tradeMatch === true,
     fakeLocal: raw.fakeLocal === true,
-    geographicPhone: raw.geographicPhone === true,
-    areaKnown: raw.areaKnown === true,
-    areaMatched: raw.areaMatched === true,
+    leadHost: raw.leadHost === true,
+    platformHost: raw.platformHost === true,
+    phoneClass: phoneClasses.includes(raw.phoneClass as RecommendPhoneClass)
+      ? (raw.phoneClass as RecommendPhoneClass)
+      : "none",
+    establishment: establishments.includes(raw.establishment as EstablishmentClue)
+      ? (raw.establishment as EstablishmentClue)
+      : "none",
+    streetAddress: raw.streetAddress === true,
     domainAgeYears: typeof raw.domainAgeYears === "number" ? raw.domainAgeYears : null,
     placeInIdentity: raw.placeInIdentity === true,
     earlyReason: asString(raw.earlyReason),
     localMention,
+    verdict: verdicts.includes(raw.verdict as RecommendVerdict)
+      ? (raw.verdict as RecommendVerdict)
+      : undefined,
+    review: reviews.includes(raw.review as RecommendReviewState)
+      ? (raw.review as RecommendReviewState)
+      : "open",
+    companyId: asString(raw.companyId),
+    hhhNotifiedAt: asString(raw.hhhNotifiedAt),
+    hhhNotifyError: asString(raw.hhhNotifyError),
     reasons: asStringList(raw.reasons).slice(0, 12),
-    notes: asStringList(raw.notes).slice(0, 8),
-    letter: storedLetter,
-    result: parsedResult.success ? parsedResult.data : undefined,
+    notes: asStringList(raw.notes).slice(0, 12),
     progress: asStringList(raw.progress).slice(-30),
     lastError: asString(raw.lastError),
   };
@@ -217,34 +245,59 @@ async function readDomainRegistration(host: string): Promise<number | null> {
   }
 }
 
-function signalsOf(payload: RecommendPayload, localMention: boolean): RecommendationSignals {
+function signalsOf(payload: RecommendPayload, localMention: boolean): RecommendReviewSignals {
   return {
     siteLoaded: payload.siteLoaded,
     nameOnPage: payload.nameOnPage,
+    nameOnLocalPage: localMention,
     tradeMatch: payload.tradeMatch,
     fakeLocal: payload.fakeLocal,
-    leadHost: false,
-    platformHost: false,
-    geographicPhone: payload.geographicPhone,
-    areaKnown: payload.areaKnown,
-    areaMatched: payload.areaMatched,
-    domainAgeYears: payload.domainAgeYears,
-    placeInIdentity: payload.placeInIdentity,
+    leadHost: payload.leadHost,
+    phoneClass: payload.phoneClass,
+    establishment: payload.establishment,
     localMention,
   };
 }
 
+function refreshClues(payload: RecommendPayload): void {
+  payload.phoneClass = recommendPhoneClass([payload.phone, payload.pageText, ...payload.phones]);
+  payload.establishment = establishmentClue(`${payload.pageTitle}\n${payload.pageText}`);
+  payload.streetAddress = pageHasStreet(payload.pageText);
+}
+
+function extraNotes(payload: RecommendPayload): string[] {
+  const notes: string[] = [];
+  if (payload.platformHost) notes.push("platform_host");
+  if (payload.placeInIdentity) notes.push("place_in_identity");
+  if (
+    payload.domainAgeYears != null &&
+    payload.domainAgeYears < RECOMMENDATION_MIN_DOMAIN_YEARS
+  ) {
+    notes.push("domain_young");
+  } else if (payload.siteLoaded && payload.host && payload.domainAgeYears == null) {
+    notes.push("domain_age_unknown");
+  }
+  return notes;
+}
+
 async function resolveSite(payload: RecommendPayload): Promise<void> {
-  const site = companySiteFromEmail(payload.email);
+  const site = companySiteFromWebsite(payload.website);
+  if (!site.ok && site.reason === "lead_host") {
+    payload.leadHost = true;
+    payload.earlyReason = site.reason;
+    payload.stage = "store";
+    note(payload, "Lead site.");
+    return;
+  }
   if (!site.ok) {
     payload.earlyReason = site.reason;
-    payload.reasons = [site.reason];
     payload.stage = "store";
     note(payload, `No company site: ${site.reason}.`);
     return;
   }
   payload.host = site.host;
   payload.website = site.website;
+  payload.platformHost = site.platform;
   payload.stage = "site";
   note(payload, `Checking ${site.host}.`);
 }
@@ -257,8 +310,7 @@ async function readSite(payload: RecommendPayload): Promise<void> {
     page.text.trim().length >= 40;
   if (usable) {
     payload.pageTitle = pageTitle(page.html);
-    payload.foundEmails = emailsInPage(page.html).slice(0, 12);
-    payload.phones = geographicPhones(page.text);
+    payload.pageText = page.text.replace(/\s+/g, " ").trim().slice(0, 8000);
     payload.nameOnPage = companyNameOnPage(payload.name, page.text);
   }
   const assessment = await assessCompany({
@@ -274,7 +326,7 @@ async function readSite(payload: RecommendPayload): Promise<void> {
   });
   if (assessment.withholdReason === "site_unreachable") {
     payload.siteLoaded = false;
-    payload.tradeMatch = false;
+    payload.tradeMatch = true;
     payload.fakeLocal = false;
   } else {
     payload.siteLoaded = true;
@@ -289,36 +341,26 @@ async function readSite(payload: RecommendPayload): Promise<void> {
 }
 
 async function applyGates(payload: RecommendPayload): Promise<void> {
-  const place = placeName(payload);
-  payload.inviteTo =
-    inviteAddress({
-      submitted: payload.email,
-      ownHost: payload.host,
-      found: payload.foundEmails,
-    }) ?? "";
-  if (payload.siteLoaded) {
+  refreshClues(payload);
+  if (payload.siteLoaded && payload.host) {
     const registered = await readDomainRegistration(payload.host);
     payload.domainAgeYears = registered == null ? null : domainAgeYears(registered);
-    const codes = knownAreaCodes(place);
-    payload.areaKnown = Boolean(codes);
-    payload.areaMatched = codes ? phoneMatchesArea(payload.phones, codes) : false;
-    payload.geographicPhone = payload.phones.length > 0;
-    payload.listedPhone =
-      matchingGeographicPhone(payload.phones, codes) ?? payload.phones[0] ?? "";
     payload.placeInIdentity = placeInSiteIdentity({
       host: payload.host,
       title: payload.pageTitle,
-      place,
+      place: placeName(payload),
       tradeNames: tradeIdentityNames(payload.tradeId),
     });
   }
-  const preview = decideRecommendation(signalsOf(payload, false));
+  const preview = decideRecommendReview(signalsOf(payload, false));
   payload.reasons = preview.reasons;
-  payload.notes = preview.notes;
-  payload.stage = preview.publish ? "mention" : "store";
+  payload.verdict = preview.verdict;
+  payload.stage = preview.verdict === "afkeur" ? "store" : "mention";
   note(
     payload,
-    preview.publish ? "Fraud gate open." : `Fraud gate closed: ${preview.reasons.join(", ")}.`,
+    preview.verdict === "afkeur"
+      ? `Afkeur: ${preview.reasons.join(", ")}.`
+      : "Geen hard fraude-signaal. Lokale pagina volgt.",
   );
 }
 
@@ -385,104 +427,118 @@ async function readMention(payload: RecommendPayload): Promise<void> {
     payload,
     payload.localMention
       ? `Local page: ${payload.localMention.sourceName}.`
-      : "No local page. Card stays geverifieerd if the gate is open.",
+      : "Geen lokale pagina.",
   );
 }
 
-async function publish(args: {
+async function deliverRecommendApproval(args: {
   store: Store;
   cells: PlaceCellStore;
+  jobId: string;
   payload: RecommendPayload;
 }): Promise<void> {
   const payload = args.payload;
-  const observedAt = new Date().toISOString();
-  if (!payload.website || payload.earlyReason) {
-    payload.result = HhhRecommendationResultSchema.parse({
-      outcome: "withheld",
-      company: null,
-      invite: "skipped",
-    });
-    payload.stage = "done";
-    note(payload, "Withheld. No invitation.");
+  if (!payload.website) {
+    payload.review = "goedgekeurd";
+    payload.hhhNotifyError = "Geen website om door te sturen";
     return;
   }
-  const decision = decideRecommendation(signalsOf(payload, Boolean(payload.localMention)));
-  payload.reasons = decision.reasons;
-  payload.notes = decision.notes;
   const place = placeName(payload);
-  const matchNote = payload.localMention
-    ? `Vermeld bij ${payload.localMention.sourceName}.`
-    : `Aanbevolen door een klant uit ${place}.`;
-  const stored = await storeRecommendation({
-    store: args.store,
-    cells: args.cells,
-    place: {
-      postcode4: payload.postcode4,
-      gemeente: payload.gemeente,
-      woonplaats: payload.woonplaats,
-      placeLabel: payload.placeLabel,
-      lat: payload.lat,
-      lon: payload.lon,
-      tradeId: payload.tradeId,
-    },
-    row: {
-      name: payload.name,
-      website: payload.website,
-      phone: payload.listedPhone || payload.phone,
-      email: payload.inviteTo || payload.email,
-      publish: decision.publish,
-      matchNote,
-      local: payload.localMention,
-      queueInvite: Boolean(payload.inviteTo),
-    },
-    observedAt,
-  });
-  if (stored.invite === "queued" && payload.inviteTo) {
-    payload.letter = recommendationLetter({
-      to: payload.inviteTo,
-      place,
-      company: payload.name,
-      tradeLabel: tradeLabel(payload.tradeId),
+  if (!payload.companyId) {
+    const stored = await storeRecommendation({
+      store: args.store,
+      cells: args.cells,
+      place: {
+        postcode4: payload.postcode4,
+        gemeente: payload.gemeente,
+        woonplaats: payload.woonplaats,
+        placeLabel: payload.placeLabel,
+        lat: payload.lat,
+        lon: payload.lon,
+        tradeId: payload.tradeId,
+      },
+      row: {
+        name: payload.name,
+        website: payload.website,
+        phone: payload.phone,
+        email: payload.email,
+        publish: true,
+        matchNote: payload.localMention
+          ? `Vermeld bij ${payload.localMention.sourceName}.`
+          : `Aanbevolen door een klant uit ${place}.`,
+        local: payload.localMention,
+        queueInvite: false,
+      },
+      observedAt: new Date().toISOString(),
     });
+    payload.companyId = stored.id ?? undefined;
   }
-  const company =
-    decision.publish && decision.status && stored.id
-      ? recommendationCard({
-          id: stored.id,
-          name: payload.name,
-          place,
-          website: payload.website,
-          phone: payload.listedPhone || undefined,
-          email: payload.inviteTo || undefined,
-          tradeId: payload.tradeId,
-          status: decision.status,
-          matchNote,
-          evidence: [
-            { kind: "website", url: payload.website, observedAt },
-            ...(payload.localMention
-              ? [
-                  {
-                    kind: payload.localMention.kind,
-                    sourceName: payload.localMention.sourceName,
-                    url: payload.localMention.url,
-                    observedAt,
-                  },
-                ]
-              : []),
-          ],
-        })
-      : null;
-  payload.result = HhhRecommendationResultSchema.parse({
-    outcome: company ? "published" : "withheld",
-    company,
-    invite: stored.invite,
+  payload.review = "goedgekeurd";
+  payload.verdict = "goed";
+  if (!payload.companyId) {
+    payload.hhhNotifyError = "Could not store the company";
+    return;
+  }
+  if (payload.hhhNotifiedAt) return;
+  const body = recommendApprovedBody({
+    requestId: payload.requestId,
+    jobId: args.jobId,
+    id: payload.companyId,
+    name: payload.name,
+    phone: payload.phone || null,
+    email: payload.email || null,
+    website: payload.website,
+    tradeId: payload.tradeId,
+    place: place === "NL" ? null : place,
+    vestigingChecked:
+      payload.siteLoaded &&
+      payload.establishment !== "office_rental" &&
+      payload.establishment !== "uncertain",
+    streetAddress: payload.streetAddress,
   });
+  const sent = await postRecommendApproved(body);
+  if (sent.ok) {
+    payload.hhhNotifiedAt = new Date().toISOString();
+    payload.hhhNotifyError = undefined;
+    return;
+  }
+  payload.hhhNotifyError = sent.error;
+}
+
+async function finish(args: {
+  store: Store;
+  cells: PlaceCellStore;
+  jobId: string;
+  payload: RecommendPayload;
+}): Promise<void> {
+  const payload = args.payload;
+  refreshClues(payload);
+  let decision = decideRecommendReview(signalsOf(payload, Boolean(payload.localMention)));
+  if (payload.earlyReason === "invalid_website" && decision.verdict !== "afkeur") {
+    decision = {
+      verdict: "twijfel",
+      reasons: [
+        "invalid_website",
+        ...decision.reasons.filter((reason) => reason !== "site_unreachable"),
+      ],
+      notes: decision.notes,
+    };
+  }
+  payload.verdict = decision.verdict;
+  payload.reasons = decision.reasons;
+  payload.notes = [...decision.notes, ...extraNotes(payload)].slice(0, 12);
+  payload.review = "open";
+  if (decision.verdict === "goed") {
+    await deliverRecommendApproval(args);
+  }
   payload.stage = "done";
   note(
     payload,
-    company
-      ? `Published as ${decision.status}. Invite ${stored.invite}.`
-      : `Withheld. Invite ${stored.invite}.`,
+    payload.verdict === "goed"
+      ? payload.hhhNotifiedAt
+        ? "Goedgekeurd en doorgestuurd."
+        : "Goedgekeurd. Nog niet afgeleverd."
+      : `Oordeel: ${payload.verdict}.`,
   );
 }
 
@@ -514,7 +570,7 @@ export async function runRecommendationSlice(args: {
     else if (payload.stage === "gates") await applyGates(payload);
     else if (payload.stage === "mention") await readMention(payload);
     else if (payload.stage === "store") {
-      await publish({ store: args.store, cells: args.cells, payload });
+      await finish({ store: args.store, cells: args.cells, jobId: job.id, payload });
     } else payload.stage = "done";
     const done = payload.stage === "done";
     if (done) {
@@ -524,7 +580,7 @@ export async function runRecommendationSlice(args: {
         id: job.id,
         status: "ready",
         payload: { ...payload },
-        publicResult: payload.result ?? null,
+        publicResult: null,
       });
       return { continue: false };
     }
@@ -559,4 +615,68 @@ export async function runRecommendationSlice(args: {
     });
     return { continue: false };
   }
+}
+
+function deskOf(id: string, requestId: string, status: string, payload: RecommendPayload): HhhDeskJob {
+  return toDeskJob({
+    id,
+    request_id: requestId,
+    status,
+    payload: { ...payload },
+    public_result: null,
+    updated_at: new Date().toISOString(),
+  });
+}
+
+export async function approveRecommendJob(args: {
+  admin: SupabaseClient;
+  store: Store;
+  cells: PlaceCellStore;
+  jobId: string;
+}): Promise<HhhDeskJob> {
+  const job = await getPartnerJob(args.admin, args.jobId);
+  const payload = job ? readRecommendPayload(job.payload) : null;
+  if (!job || !payload) throw new Error("Recommendation job not found");
+  if (job.status !== "ready" || payload.stage !== "done") {
+    throw new Error("De controle is nog niet klaar");
+  }
+  if (!payload.hhhNotifiedAt) {
+    if (payload.verdict !== "goed" && !payload.notes.includes("handmatig_goedgekeurd")) {
+      payload.notes = [...payload.notes, "handmatig_goedgekeurd"].slice(0, 12);
+    }
+    await deliverRecommendApproval({
+      store: args.store,
+      cells: args.cells,
+      jobId: job.id,
+      payload,
+    });
+    await savePartnerJob(args.admin, {
+      id: job.id,
+      status: "ready",
+      payload: { ...payload },
+      publicResult: null,
+    });
+  }
+  return deskOf(job.id, job.request_id, "ready", payload);
+}
+
+export async function rejectRecommendJob(args: {
+  admin: SupabaseClient;
+  jobId: string;
+}): Promise<HhhDeskJob> {
+  const job = await getPartnerJob(args.admin, args.jobId);
+  const payload = job ? readRecommendPayload(job.payload) : null;
+  if (!job || !payload) throw new Error("Recommendation job not found");
+  if (job.status !== "ready" || payload.stage !== "done") {
+    throw new Error("De controle is nog niet klaar");
+  }
+  if (payload.hhhNotifiedAt) throw new Error("Al doorgestuurd naar HHH");
+  payload.review = "afgekeurd";
+  await savePartnerJob(args.admin, {
+    id: job.id,
+    status: "ready",
+    payload: { ...payload },
+    publicResult: null,
+  });
+  return deskOf(job.id, job.request_id, "ready", payload);
 }

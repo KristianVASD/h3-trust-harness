@@ -40,7 +40,9 @@ export function isHhhPartnerPath(path: string): boolean {
   const clean = path.split("?")[0] ?? path;
   return (
     clean === "/api/partner/hhh/shortlist" ||
-    clean.startsWith("/api/partner/hhh/shortlist/")
+    clean.startsWith("/api/partner/hhh/shortlist/") ||
+    clean === "/api/partner/hhh/recommend" ||
+    clean.startsWith("/api/partner/hhh/recommend/")
   );
 }
 

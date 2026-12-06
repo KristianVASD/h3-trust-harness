@@ -364,6 +364,15 @@ describe("partner token", () => {
     assert.equal(partnerRouteDecision(true, "/api/internal/hhh-found/knockout"), "deny");
     assert.equal(partnerRouteDecision(true, "/api/internal/address-search/step"), "deny");
     assert.equal(partnerRouteDecision(true, "/api/partner/hhh/shortlist"), "allow");
+    assert.equal(partnerRouteDecision(true, "/api/partner/hhh/recommend"), "allow");
+    assert.equal(
+      partnerRouteDecision(true, "/api/partner/hhh/recommend/11111111-1111-4111-8111-111111111111"),
+      "allow",
+    );
+    assert.equal(
+      partnerRouteDecision(true, "/api/control/hhh-recommend/11111111-1111-4111-8111-111111111111/approve"),
+      "deny",
+    );
     assert.equal(
       partnerRouteDecision(true, "/api/partner/hhh/shortlist/11111111-1111-4111-8111-111111111111"),
       "allow",

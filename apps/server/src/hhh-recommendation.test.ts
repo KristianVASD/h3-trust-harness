@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  HhhRecommendationRequestSchema,
   acceptLocalPage,
   companyNameOnPage,
   companySiteFromEmail,
+  companySiteFromWebsite,
+  decideRecommendReview,
   decideRecommendation,
+  establishmentClue,
+  recommendApprovedBody,
+  recommendPhoneClass,
   domainAgeYears,
   geographicPhones,
   inviteAddress,
@@ -18,6 +24,7 @@ import {
   recommendationLetter,
   registrationMillis,
   tradeIdentityNames,
+  type RecommendReviewSignals,
   type RecommendationSignals,
   cardFromStoredFound,
 } from "@h3-trust/schema";
@@ -41,6 +48,122 @@ function openGate(patch: Partial<RecommendationSignals> = {}): RecommendationSig
     ...patch,
   };
 }
+
+function review(patch: Partial<RecommendReviewSignals> = {}): RecommendReviewSignals {
+  return {
+    siteLoaded: true,
+    nameOnPage: true,
+    nameOnLocalPage: false,
+    tradeMatch: true,
+    fakeLocal: false,
+    leadHost: false,
+    phoneClass: "mobile",
+    establishment: "none",
+    localMention: false,
+    ...patch,
+  };
+}
+
+describe("recommendation request", () => {
+  it("accepts a website without an email address", () => {
+    const parsed = HhhRecommendationRequestSchema.parse({
+      requestId: "hhh-rec-abc12345-1",
+      tradeId: "paint",
+      name: "Jansen Schilders",
+      phone: "06 12345678",
+      website: "https://jansenschilders.nl/",
+      recommenderRef: "0123456789abcdef",
+      postcode4: "2161",
+      reason: "fijne schilder",
+    });
+    assert.equal(parsed.email, undefined);
+    assert.equal(parsed.website, "https://jansenschilders.nl/");
+  });
+});
+
+describe("resident recommendation review", () => {
+  it("keeps a 06 and a young firm as twijfel until a local page exists", () => {
+    const decision = decideRecommendReview(review());
+    assert.equal(decision.verdict, "twijfel");
+    assert.ok(decision.reasons.includes("no_local_page"));
+    assert.equal(decision.reasons.includes("national_phone"), false);
+    assert.equal(decision.reasons.includes("domain_too_young"), false);
+    assert.equal(decision.notes.includes("mobile_phone"), true);
+  });
+
+  it("approves a 06 firm named on a local page, including from a business unit", () => {
+    const decision = decideRecommendReview(
+      review({ localMention: true, nameOnLocalPage: true, establishment: "business_unit" }),
+    );
+    assert.equal(decision.verdict, "goed");
+    assert.ok(decision.notes.includes("business_unit"));
+    assert.equal(decision.reasons.includes("domain_too_young"), false);
+  });
+
+  it("rejects a firm that only has an 088 number", () => {
+    assert.equal(recommendPhoneClass(["088 123 4567"]), "national");
+    assert.equal(recommendPhoneClass(["06 12345678"]), "mobile");
+    assert.equal(recommendPhoneClass(["0252 412 345"]), "geographic");
+    assert.equal(recommendPhoneClass(["088 123 4567", "06 12345678"]), "mixed");
+    const decision = decideRecommendReview(
+      review({ phoneClass: "national", localMention: true, nameOnLocalPage: true }),
+    );
+    assert.equal(decision.verdict, "afkeur");
+    assert.ok(decision.reasons.includes("national_phone"));
+  });
+
+  it("rejects a flex office and does not reject a business unit", () => {
+    assert.equal(establishmentClue("Gevestigd bij Regus Amsterdam, virtueel kantoor"), "office_rental");
+    assert.equal(
+      establishmentClue("Wij zitten in een bedrijfsunit op het bedrijventerrein"),
+      "business_unit",
+    );
+    assert.equal(
+      decideRecommendReview(
+        review({ establishment: "office_rental", localMention: true, nameOnLocalPage: true }),
+      ).verdict,
+      "afkeur",
+    );
+  });
+
+  it("leaves a mixed 088 and 06 as twijfel", () => {
+    const decision = decideRecommendReview(
+      review({ phoneClass: "mixed", localMention: true, nameOnLocalPage: true }),
+    );
+    assert.equal(decision.verdict, "twijfel");
+    assert.ok(decision.reasons.includes("mixed_phone"));
+  });
+
+  it("sends only the approved company HHH publishes", () => {
+    const body = recommendApprovedBody({
+      requestId: "hhh-rec-abc12345-1",
+      jobId: "11111111-1111-4111-8111-111111111111",
+      id: "22222222-2222-4222-8222-222222222222",
+      name: "Jansen Schilders",
+      phone: "06 12345678",
+      email: null,
+      website: "https://jansenschilders.nl",
+      tradeId: "paint",
+      place: "Lisse",
+      vestigingChecked: true,
+      streetAddress: false,
+    });
+    const json = JSON.stringify(body);
+    assert.deepEqual(Object.keys(body).sort(), ["company", "jobId", "outcome", "requestId"]);
+    assert.equal(body.outcome, "approved");
+    assert.equal(body.company.status, "lokaal_verbonden");
+    assert.deepEqual(body.company.badges, ["vestiging_gecontroleerd"]);
+    assert.equal(body.company.email, null);
+    assert.equal(json.includes("published"), false);
+    assert.equal(json.includes("withheld"), false);
+    assert.equal(json.includes("geverifieerd"), false);
+    assert.equal(json.includes("invite"), false);
+    const site = companySiteFromWebsite("https://www.jansenschilders.nl/contact");
+    assert.equal(site.ok, true);
+    if (site.ok) assert.equal(site.host, "jansenschilders.nl");
+    assert.equal(companySiteFromWebsite("https://www.werkspot.nl/bedrijf").ok, false);
+  });
+});
 
 describe("recommendation site", () => {
   it("uses the email domain as the company site", () => {

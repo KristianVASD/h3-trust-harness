@@ -153,6 +153,19 @@ export type HhhDeskJob = {
   visitCount: number;
   /** HandyHouseHelp asked for a person to search. No automatic run was started. */
   deepSearch: boolean;
+  /** A resident recommendation, reviewed as goed, afkeur, or twijfel. */
+  recommend: boolean;
+  companyName?: string;
+  website?: string;
+  phone?: string;
+  phoneClass?: string;
+  establishment?: string;
+  verdict?: "goed" | "afkeur" | "twijfel";
+  review?: "open" | "goedgekeurd" | "afgekeurd";
+  localPage?: string;
+  notes: string[];
+  hhhNotifiedAt?: string;
+  hhhNotifyError?: string;
 };
 
 function textOf(value: unknown): string {
@@ -233,6 +246,32 @@ export function toDeskJob(row: Record<string, unknown>): HhhDeskJob {
     checked: typeof payload.assessIndex === "number" ? payload.assessIndex : 0,
     visitCount: Array.isArray(payload.shortlist) ? payload.shortlist.length : 0,
     deepSearch: payload.deepSearch === true || payload.route === "deep-search",
+    recommend: payload.route === "recommend-check",
+    companyName: textOf(payload.name) || undefined,
+    website: textOf(payload.website) || undefined,
+    phone: textOf(payload.phone) || undefined,
+    phoneClass: textOf(payload.phoneClass) || undefined,
+    establishment: textOf(payload.establishment) || undefined,
+    verdict:
+      payload.verdict === "goed" || payload.verdict === "afkeur" || payload.verdict === "twijfel"
+        ? payload.verdict
+        : undefined,
+    review:
+      payload.review === "open" ||
+      payload.review === "goedgekeurd" ||
+      payload.review === "afgekeurd"
+        ? payload.review
+        : undefined,
+    localPage: textOf(
+      payload.localMention && typeof payload.localMention === "object"
+        ? (payload.localMention as { sourceName?: unknown }).sourceName
+        : "",
+    ) || undefined,
+    notes: Array.isArray(payload.notes)
+      ? payload.notes.filter((item): item is string => typeof item === "string")
+      : [],
+    hhhNotifiedAt: textOf(payload.hhhNotifiedAt) || undefined,
+    hhhNotifyError: textOf(payload.hhhNotifyError) || undefined,
   };
 }
 

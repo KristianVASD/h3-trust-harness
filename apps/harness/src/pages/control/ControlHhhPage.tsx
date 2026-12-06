@@ -51,6 +51,51 @@ function liveJob(job: HhhDeskJob): boolean {
   return job.status === "queued" || job.status === "running";
 }
 
+function isRecommend(job: HhhDeskJob): boolean {
+  return job.recommend === true;
+}
+
+const REASON_LABEL: Record<string, string> = {
+  lead_host: "Lead-site",
+  fake_local: "Lijkt geen lokaal bedrijf",
+  trade_mismatch: "Vak komt niet overeen",
+  national_phone: "Alleen 085/088 of een servicenummer",
+  office_rental: "Kantoorverhuur of virtueel kantoor",
+  site_unreachable: "Site niet te lezen",
+  name_missing: "Naam niet teruggevonden",
+  mixed_phone: "085/088 en een direct nummer",
+  phone_unread: "Nummer niet te lezen",
+  office_uncertain: "Adres onzeker",
+  no_local_page: "Geen lokale pagina",
+  invalid_website: "Website ongeldig",
+  business_unit: "Bedrijfsunit",
+  mobile_phone: "06-nummer",
+  domain_young: "Jong domein",
+  domain_age_unknown: "Domeinleeftijd onbekend",
+  platform_host: "Platformsite",
+  place_in_identity: "Plaats in de sitenaam",
+  handmatig_goedgekeurd: "Handmatig goedgekeurd",
+};
+
+const PHONE_LABEL: Record<string, string> = {
+  geographic: "Geografisch nummer",
+  mobile: "06",
+  national: "085/088",
+  mixed: "085/088 en een direct nummer",
+  none: "Nummer niet gelezen",
+};
+
+const PLACE_LABEL: Record<string, string> = {
+  office_rental: "Kantoorverhuur",
+  business_unit: "Bedrijfsunit",
+  uncertain: "Adres onzeker",
+  none: "Geen bijzonder adres",
+};
+
+function reasonLabel(code: string): string {
+  return REASON_LABEL[code] ?? code;
+}
+
 export function ControlHhhPage() {
   const { isAdmin, loading: authLoading } = useAuth();
   const { needsLogin } = useCanInteract();
@@ -70,6 +115,8 @@ export function ControlHhhPage() {
   const [openId, setOpenId] = useState<string | null>(null);
   const [drivingId, setDrivingId] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
+  const [desk, setDesk] = useState<"shortlist" | "aanbevolen">("shortlist");
+  const [actingId, setActingId] = useState<string | null>(null);
   const driveRef = useRef(false);
 
   async function load() {
@@ -226,6 +273,31 @@ export function ControlHhhPage() {
     }
   }
 
+  async function onRecommend(jobId: string, action: "approve" | "reject") {
+    if (!isAdmin || actingId) return;
+    setActingId(jobId);
+    setError(null);
+    try {
+      const res =
+        action === "approve"
+          ? await api.approveHhhRecommend(jobId)
+          : await api.rejectHhhRecommend(jobId);
+      setJobs((current) => current.map((job) => (job.id === res.job.id ? res.job : job)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the recommendation");
+    } finally {
+      setActingId(null);
+    }
+  }
+
+  const recommendations = jobs.filter(isRecommend);
+  const openRecommendations = recommendations.filter(
+    (job) => job.review !== "goedgekeurd" && job.review !== "afgekeurd",
+  );
+  const closedRecommendations = recommendations.filter(
+    (job) => job.review === "goedgekeurd" || job.review === "afgekeurd",
+  );
+
   return (
     <div>
       <header className="control-hero">
@@ -318,6 +390,30 @@ export function ControlHhhPage() {
       ) : null}
 
       {isAdmin ? (
+        <div className="control-tabs" role="tablist">
+          <button
+            className={desk === "shortlist" ? "control-tab active" : "control-tab"}
+            type="button"
+            role="tab"
+            aria-selected={desk === "shortlist"}
+            onClick={() => setDesk("shortlist")}
+          >
+            Shortlist
+          </button>
+          <button
+            className={desk === "aanbevolen" ? "control-tab active" : "control-tab"}
+            type="button"
+            role="tab"
+            aria-selected={desk === "aanbevolen"}
+            onClick={() => setDesk("aanbevolen")}
+          >
+            Aanbevolen
+            {openRecommendations.length > 0 ? ` (${openRecommendations.length})` : ""}
+          </button>
+        </div>
+      ) : null}
+
+      {isAdmin && desk === "shortlist" ? (
         <section className="panel control-start">
           <h2>Start a shortlist</h2>
           <p className="hint">
@@ -380,7 +476,7 @@ export function ControlHhhPage() {
         </section>
       ) : null}
 
-      {isAdmin ? (
+      {isAdmin && desk === "shortlist" ? (
         <section className="panel" style={{ marginTop: "1.25rem" }}>
           <h2>Handmatige zoektocht</h2>
           <p className="hint">
@@ -410,14 +506,134 @@ export function ControlHhhPage() {
         </section>
       ) : null}
 
-      {isAdmin ? (
+      {isAdmin && desk === "aanbevolen" ? (
+        <section className="panel" style={{ marginTop: "1.25rem" }}>
+          <h2>Aanbevolen</h2>
+          <p className="hint">
+            Afkeur en twijfel blijven hier. Goedkeuren stuurt het bedrijf naar HandyHouseHelp.
+            Definitief afkeuren stuurt niets.
+          </p>
+          {loading ? <p className="muted">Laden…</p> : null}
+          {!loading && recommendations.length === 0 ? (
+            <div className="empty">Nog geen aanbevelingen.</div>
+          ) : null}
+          {openRecommendations.map((job) => {
+            const busy = actingId === job.id;
+            const open = job.review !== "afgekeurd" && job.status === "ready" && job.verdict;
+            return (
+              <article key={job.id} className="mission-card">
+                <div className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+                  <StatusChip
+                    label={job.verdict === "afkeur" ? "Afkeur" : job.verdict === "twijfel" ? "Twijfel" : job.status}
+                    tone={job.verdict === "afkeur" ? "waiting" : "active"}
+                  />
+                  <StatusChip label={tradeLabel(job.tradeId)} />
+                </div>
+                <h3 style={{ margin: "0.6rem 0 0.2rem" }}>
+                  {job.companyName || "Bedrijf"} · {placeOf(job)}
+                </h3>
+                <p className="muted" style={{ margin: 0 }}>
+                  {job.requestId}
+                  {job.updatedAt ? ` · ${new Date(job.updatedAt).toLocaleString()}` : ""}
+                </p>
+                <p style={{ margin: "0.45rem 0 0" }}>
+                  {job.website ? (
+                    <a href={job.website} target="_blank" rel="noreferrer">
+                      {job.website}
+                    </a>
+                  ) : (
+                    "Geen website"
+                  )}
+                  {job.phone ? ` · ${job.phone}` : ""}
+                  {job.phoneClass ? ` · ${PHONE_LABEL[job.phoneClass] ?? job.phoneClass}` : ""}
+                </p>
+                <p className="muted" style={{ margin: "0.35rem 0 0" }}>
+                  {PLACE_LABEL[job.establishment ?? ""] ?? "Adres niet gelezen"}
+                  {" · "}
+                  {job.localPage ? `Lokale pagina: ${job.localPage}` : "Geen lokale pagina"}
+                </p>
+                {(job.withheld.length > 0 || (job.notes ?? []).length > 0) ? (
+                  <p style={{ margin: "0.45rem 0 0" }}>
+                    {[...job.withheld, ...(job.notes ?? [])].map(reasonLabel).join(" · ")}
+                  </p>
+                ) : null}
+                {job.lastError ? <div className="error">{job.lastError}</div> : null}
+                {liveJob(job) ? <p className="muted">Controle loopt.</p> : null}
+                {open ? (
+                  <div className="row" style={{ gap: "0.5rem", marginTop: "0.75rem" }}>
+                    <button
+                      className="btn"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void onRecommend(job.id, "approve")}
+                    >
+                      {busy ? "Bezig…" : "Goedkeuren"}
+                    </button>
+                    <button
+                      className="btn secondary"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void onRecommend(job.id, "reject")}
+                    >
+                      Definitief afkeuren
+                    </button>
+                  </div>
+                ) : null}
+              </article>
+            );
+          })}
+          {closedRecommendations.length > 0 ? (
+            <>
+              <h3 style={{ margin: "1.2rem 0 0.4rem" }}>Afgehandeld</h3>
+              {closedRecommendations.map((job) => (
+                <article key={job.id} className="mission-card">
+                  <div className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
+                    <StatusChip
+                      label={job.review === "goedgekeurd" ? "Goed" : "Afgekeurd"}
+                      tone={job.review === "goedgekeurd" ? "done" : "waiting"}
+                    />
+                    {job.review === "goedgekeurd" ? (
+                      <StatusChip
+                        label={job.hhhNotifiedAt ? "Doorgestuurd" : "Nog niet afgeleverd"}
+                        tone={job.hhhNotifiedAt ? "done" : "waiting"}
+                      />
+                    ) : null}
+                  </div>
+                  <h3 style={{ margin: "0.6rem 0 0.2rem" }}>
+                    {job.companyName || "Bedrijf"} · {placeOf(job)}
+                  </h3>
+                  <p className="muted" style={{ margin: 0 }}>
+                    {job.website || "Geen website"}
+                    {job.phone ? ` · ${job.phone}` : ""}
+                    {job.localPage ? ` · ${job.localPage}` : ""}
+                  </p>
+                  {job.hhhNotifyError ? <p className="error">{job.hhhNotifyError}</p> : null}
+                  {job.review === "goedgekeurd" && !job.hhhNotifiedAt ? (
+                    <button
+                      className="btn secondary"
+                      type="button"
+                      style={{ marginTop: "0.75rem" }}
+                      disabled={actingId === job.id}
+                      onClick={() => void onRecommend(job.id, "approve")}
+                    >
+                      {actingId === job.id ? "Bezig…" : "Opnieuw sturen"}
+                    </button>
+                  ) : null}
+                </article>
+              ))}
+            </>
+          ) : null}
+        </section>
+      ) : null}
+
+      {isAdmin && desk === "shortlist" ? (
         <section className="panel" style={{ marginTop: "1.25rem" }}>
           <h2>Requests</h2>
           {loading ? <p className="muted">Loading requests…</p> : null}
-          {!loading && jobs.filter((job) => !isDeepSearch(job)).length === 0 ? (
+          {!loading && jobs.filter((job) => !isDeepSearch(job) && !isRecommend(job)).length === 0 ? (
             <div className="empty">No shortlist requests yet.</div>
           ) : null}
-          {jobs.filter((job) => !isDeepSearch(job)).map((job) => {
+          {jobs.filter((job) => !isDeepSearch(job) && !isRecommend(job)).map((job) => {
             const open = openId === job.id;
             const at = railIndex(job);
             const latest = job.progress[job.progress.length - 1];

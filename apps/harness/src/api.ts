@@ -106,6 +106,18 @@ export type HhhDeskJob = {
   checked: number;
   visitCount: number;
   deepSearch?: boolean;
+  recommend?: boolean;
+  companyName?: string;
+  website?: string;
+  phone?: string;
+  phoneClass?: string;
+  establishment?: string;
+  verdict?: "goed" | "afkeur" | "twijfel";
+  review?: "open" | "goedgekeurd" | "afgekeurd";
+  localPage?: string;
+  notes?: string[];
+  hhhNotifiedAt?: string;
+  hhhNotifyError?: string;
 };
 
 export type LocalSourceSummary = {
@@ -946,6 +958,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ limit }),
     }),
+  approveHhhRecommend: (jobId: string) =>
+    request<{ job: HhhDeskJob }>(
+      `/control/hhh-recommend/${encodeURIComponent(jobId)}/approve`,
+      { method: "POST", body: "{}" },
+    ),
+  rejectHhhRecommend: (jobId: string) =>
+    request<{ job: HhhDeskJob }>(
+      `/control/hhh-recommend/${encodeURIComponent(jobId)}/reject`,
+      { method: "POST", body: "{}" },
+    ),
   getLocalSources: () => request<LocalSourceSummary>("/control/local-sources"),
   importLocalSources: (csv: string) =>
     request<{ imported: number; skipped: number }>("/control/local-sources/import", {
